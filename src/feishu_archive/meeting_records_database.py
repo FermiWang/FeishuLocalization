@@ -235,7 +235,12 @@ class MeetingRecordsDatabase:
                 else:
                     raise ValueError(f"unknown meeting sync event: {event_type}")
                 for affected_date in {old_date, new_date} - {""}:
-                    if affected_date in report_dates:
+                    # report_dates can predate a concurrent report commit. A
+                    # receipt in this database closes the other side of that race.
+                    if affected_date in report_dates or con.execute(
+                        "SELECT 1 FROM report_snapshots WHERE meeting_date=? LIMIT 1",
+                        (affected_date,),
+                    ).fetchone():
                         snapshot = self._snapshot_hash_with_connection(con, affected_date)
                         con.execute(
                             """INSERT INTO stale_dates
@@ -272,12 +277,36 @@ class MeetingRecordsDatabase:
             ).fetchall()
             return {"items": [dict(row) for row in rows], "count": len(rows)}
 
-    def mark_refreshed(self, meeting_date: str, insights_run_id: int) -> None:
+    def mark_refreshed(
+        self, meeting_date: str, insights_run_id: int, expected_snapshot_hash: str | None = None,
+    ) -> bool:
+        """Acknowledge only the revision actually used by a published run."""
         now = int(time.time() * 1000)
         with self.connection() as con:
+            con.execute("BEGIN IMMEDIATE")
             snapshot = self._snapshot_hash_with_connection(con, meeting_date)
+            if expected_snapshot_hash is not None and snapshot != expected_snapshot_hash:
+                # A first report might have committed after sync enumerated
+                # report dates. Keep newer acknowledgements or pending rows.
+                con.execute(
+                    """INSERT INTO stale_dates
+                       (meeting_date,status,reason,meeting_snapshot_hash,detected_at)
+                       VALUES (?,'pending','会议证据已更新，待人工刷新',?,?)
+                       ON CONFLICT(meeting_date) DO UPDATE SET status='pending',
+                       reason=excluded.reason,meeting_snapshot_hash=excluded.meeting_snapshot_hash,
+                       detected_at=excluded.detected_at,refreshed_at=NULL,insights_run_id=NULL
+                       WHERE stale_dates.meeting_snapshot_hash<>excluded.meeting_snapshot_hash""",
+                    (meeting_date, snapshot, now),
+                )
+                return False
+            prior = con.execute(
+                "SELECT meeting_snapshot_hash FROM report_snapshots WHERE meeting_date=? AND insights_run_id=?",
+                (meeting_date, insights_run_id),
+            ).fetchone()
+            if prior is not None and prior[0] != snapshot:
+                return False
             con.execute(
-                """INSERT OR REPLACE INTO report_snapshots
+                """INSERT OR IGNORE INTO report_snapshots
                    (meeting_date,insights_run_id,meeting_snapshot_hash,created_at) VALUES (?,?,?,?)""",
                 (meeting_date, insights_run_id, snapshot, now),
             )
@@ -290,6 +319,7 @@ class MeetingRecordsDatabase:
                    refreshed_at=excluded.refreshed_at,insights_run_id=excluded.insights_run_id""",
                 (meeting_date, snapshot, now, now, insights_run_id),
             )
+            return True
 
     def evidence_for_day(self, meeting_date: str, timezone: str | ZoneInfo) -> list[dict[str, Any]]:
         zone = ZoneInfo(timezone) if isinstance(timezone, str) else timezone

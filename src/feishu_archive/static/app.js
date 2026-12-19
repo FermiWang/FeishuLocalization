@@ -25,6 +25,8 @@ const state = {
   mailPollTimer: null,
   insightsLoaded: false,
   insightsRefreshDate: null,
+  insightsRefreshHash: null,
+  insightsRequest: 0,
 };
 const $ = (id) => document.getElementById(id);
 
@@ -87,12 +89,9 @@ function setMode(mode) {
 }
 
 function yesterdayIso() {
-  const value = new Date();
-  value.setDate(value.getDate() - 1);
-  const year = value.getFullYear();
-  const month = String(value.getMonth() + 1).padStart(2, "0");
-  const day = String(value.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  // Use the report's calendar even when the reader is travelling.
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" })
+    .format(new Date(Date.now() - 86400000));
 }
 
 function renderInsightItems(rootId, items) {
@@ -162,26 +161,90 @@ function renderInsightItems(rootId, items) {
   });
 }
 
+function insightQueueText(queue, date) {
+  const labels = {
+    queued: "已排队", waiting_source: "等待资料同步", waiting_capacity: "等待推理资源",
+    pending: "等待处理", running: "正在生成", review: "等待核实", retry: "等待重试",
+    published: "已完成生成", pending_refresh: "待本人确认刷新", held: "已暂缓",
+    idle: "暂无排队任务", unavailable: "暂时无法读取队列状态",
+  };
+  const lines = [];
+  if (queue.report_date === date) {
+    const label = queue.enabled === false ? "自动补报未启用" : labels[queue.state];
+    if (label) lines.push(label);
+    const reasons = {
+      chat_window_gap: "聊天时间范围未覆盖全天，等待补查",
+      capacity_guard: "214 健康状态或有效容量暂不满足条件",
+      dispatch_queued: "214 已接单，等待派发", dispatch_running: "214 正在推理",
+      dispatch_reconcile: "正在核对上次请求", dispatch_review: "请求状态待核实，已暂停新提交",
+      partial_review: "分片或归纳未通过校验", identity_review: "专属身份需要核验",
+      recovery_pause: "维护或并发恢复中", recovery_unconfirmed: "等待确认并发恢复状态",
+      coordinator_unavailable: "暂时无法连接 214", meeting_changed: "会议版本已更新",
+      new_source_snapshot: "来源已更新，等待重新分析", recheck_sources: "正在复核来源",
+      untracked_job: "214 有未对账的请求", incomplete_sources: "来源尚未完整",
+    };
+    if (queue.reason) lines.push(reasons[queue.reason] || queue.reason);
+    if (queue.overdue) lines.push("已超过次日 07:30 目标时间");
+    if (queue.estimated_minutes) lines.push(`按本次进度估算还需约 ${queue.estimated_minutes} 分钟`);
+    if (queue.total_parts > 0) lines.push(`已完成 ${queue.completed_parts || 0}/${queue.total_parts} 个分片`);
+    const next = new Date(queue.next_check_at);
+    if (queue.next_check_at && Number.isFinite(next.getTime())) {
+      const time = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+      }).format(next);
+      lines.push(`下次检查 ${time}（上海时间）`);
+    }
+  }
+  if (queue.latest_published_date) lines.push(`最近正式日报 ${queue.latest_published_date}`);
+  return lines.join(" · ");
+}
+
+function showMeetingState(meetingStatus, reportDate) {
+  const warning = $("insights-meeting-warning");
+  const stale = meetingStatus.stale?.items?.find((item) => item.meeting_date === reportDate);
+  state.insightsRefreshDate = stale ? reportDate : null;
+  state.insightsRefreshHash = stale?.meeting_snapshot_hash || null;
+  $("insights-refresh").hidden = !stale;
+  warning.hidden = false;
+  if (stale) {
+    warning.textContent = "会议证据已更新，请由本人确认刷新。旧日报仍会保留。";
+  } else if (meetingStatus.status === "error" || meetingStatus.error) {
+    warning.textContent = "会议记录同步不完整。可稍后重试会议同步。";
+  } else {
+    warning.hidden = true;
+    warning.textContent = "";
+  }
+}
+
 async function loadInsights(updateHistory = true) {
   const reportDate = $("insights-date").value || yesterdayIso();
+  const requestId = ++state.insightsRequest;
   $("insights-date").value = reportDate;
   $("insights-meta").textContent = "正在从本机洞察数据库读取…";
+  showMeetingState({}, reportDate);
+  if (updateHistory) {
+    const url = new URL(window.location.href);
+    url.search = "";
+    url.searchParams.set("mode", "insights");
+    url.searchParams.set("date", reportDate);
+    history.pushState({}, "", url);
+  }
+  let insightStatus = {};
   try {
-    const data = await request(`/api/insights/daily?date=${encodeURIComponent(reportDate)}`);
-    let insightStatus = {};
-    try {
-      insightStatus = await request("/api/insights/status");
-    } catch (_) {
-      insightStatus = {};
-    }
+    const query = `?date=${encodeURIComponent(reportDate)}`;
+    const [reportReply, statusReply] = await Promise.allSettled([
+      request("/api/insights/daily" + query), request("/api/insights/status" + query),
+    ]);
+    if (requestId !== state.insightsRequest) return;
+    if (statusReply.status === "rejected" && statusReply.reason.status === 401) throw statusReply.reason;
+    if (statusReply.status === "fulfilled") insightStatus = statusReply.value;
+    if (reportReply.status === "rejected") throw reportReply.reason;
+    const data = reportReply.value;
     const run = data.item || {};
     const report = run.report || run;
     const counts = report.coverage?.counts || {};
     const ledger = report.task_ledger || {};
     const backfill = insightStatus.backfill || {};
-    const meetingStatus = insightStatus.meeting_records || {};
-    const staleItems = meetingStatus.stale?.items || [];
-    const stale = staleItems.find((item) => item.meeting_date === reportDate);
     $("insights-title").textContent = `每日洞察 · ${report.report_date || reportDate}`;
     $("insights-meta").textContent = `${report.timezone || ""} · 模型 ${report.model || "未记录"} · 状态 ${report.model_status || run.status || "unknown"}`;
     const ledgerText = backfill.historical_analysis_complete && backfill.cumulative_ledger_complete
@@ -194,40 +257,30 @@ async function loadInsights(updateHistory = true) {
             ? `累计待办已核对：${ledger.coverage_start || ""} 至 ${ledger.coverage_end || ""}。`
             : `累计待办仅覆盖已成功日报；全历史回填尚未启动。`;
     $("insights-coverage").textContent = `覆盖：聊天 ${counts.chat || 0} 条；收到邮件 ${counts.mail_received || 0} 封；发出邮件 ${counts.mail_sent || 0} 封；知识库新增 ${counts.wiki_created || 0} 篇、编辑 ${counts.wiki_edited || 0} 篇；详细会议记录 ${counts.meetings || 0} 场、${counts.meeting_sections || 0} 个章节。${ledgerText}`;
-    const meetingWarning = $("insights-meeting-warning");
-    const refreshButton = $("insights-refresh");
-    state.insightsRefreshDate = stale ? reportDate : null;
-    refreshButton.hidden = !stale;
-    if (stale) {
-      meetingWarning.hidden = false;
-      meetingWarning.textContent = "会议证据已更新，当前历史日报尚未引用最新修订。请由本人点击刷新；旧日报仍会保留。";
-    } else if (meetingStatus.status === "error" || meetingStatus.error) {
-      meetingWarning.hidden = false;
-      meetingWarning.textContent = "会议记录同步不完整；聊天、知识库和邮箱阅读不受影响。可稍后重试会议同步。";
-    } else {
-      meetingWarning.hidden = true;
-      meetingWarning.textContent = "";
-    }
+    showMeetingState(insightStatus.meeting_records || {}, reportDate);
     renderInsightItems("insights-yesterday", report.yesterday_summary);
     renderInsightItems("insights-today", report.today_plan);
     renderInsightItems("insights-opportunities", report.commercial_opportunities);
-    const publication = report.published === false ? "未发布（部分结果）" : "已发布";
-    $("insights-status").textContent = `${publication}；当前显示 ${report.report_date || reportDate}`;
-    state.insightsLoaded = true;
-    if (updateHistory) {
-      const url = new URL(window.location.href);
-      url.search = "";
-      url.searchParams.set("mode", "insights");
-      url.searchParams.set("date", reportDate);
-      history.pushState({}, "", url);
+    const publication = data.is_formal_daily ? "正式日报已发布"
+      : data.analysis_mode === "historical_backfill" ? "历史回填（非正式日报）" : "存档版本（非正式日报）";
+    $("insights-status").textContent = `${publication} · ${report.report_date || reportDate}`;
+    if (!data.is_formal_daily) {
+      $("insights-meta").textContent = [publication, insightQueueText(insightStatus.daily_queue || {}, reportDate)]
+        .filter(Boolean).join(" · ");
     }
+    state.insightsLoaded = true;
   } catch (error) {
-    const message = mailAccessMessage(error);
+    if (requestId !== state.insightsRequest) return;
+    state.insightsLoaded = false;
+    const missing = error.status === 404;
+    const message = missing ? "该日期尚无正式日报" : mailAccessMessage(error);
+    $("insights-title").textContent = `每日洞察 · ${reportDate}`;
     $("insights-status").textContent = message;
     $("insights-meta").textContent = message;
-    $("insights-coverage").textContent = "日报不可用；四条证据通道不会因此受影响。";
-    $("insights-meeting-warning").hidden = true;
-    $("insights-refresh").hidden = true;
+    $("insights-coverage").textContent = missing
+      ? insightQueueText(insightStatus.daily_queue || {}, reportDate) || "暂无该日期的调度记录。"
+      : "日报暂不可用。";
+    showMeetingState(missing ? insightStatus.meeting_records || {} : {}, reportDate);
     renderInsightItems("insights-yesterday", []);
     renderInsightItems("insights-today", []);
     renderInsightItems("insights-opportunities", []);
@@ -1169,6 +1222,10 @@ $("mode-insights").addEventListener("click", async () => {
   await loadInsights(true);
 });
 $("insights-load").addEventListener("click", () => loadInsights(true));
+$("insights-date").addEventListener("input", () => {
+  state.insightsRequest += 1;
+  showMeetingState({}, null);
+});
 $("insights-refresh").addEventListener("click", async () => {
   const reportDate = state.insightsRefreshDate;
   if (!reportDate) return;
@@ -1182,11 +1239,13 @@ $("insights-refresh").addEventListener("click", async () => {
         "Content-Type": "application/json",
         "X-Feishu-Archive-Action": "insights-refresh",
       },
-      body: JSON.stringify({ report_date: reportDate }),
+      body: JSON.stringify({ report_date: reportDate, expected_snapshot_hash: state.insightsRefreshHash }),
     });
+    if (state.insightsRefreshDate !== reportDate) return;
     $("insights-meeting-warning").hidden = false;
     $("insights-meeting-warning").textContent = "刷新任务已启动；模型繁忙时会等待，完成后请重新查看该日期。";
   } catch (error) {
+    if (state.insightsRefreshDate !== reportDate) return;
     $("insights-meeting-warning").hidden = false;
     $("insights-meeting-warning").textContent = error.message || "刷新启动失败";
   } finally {

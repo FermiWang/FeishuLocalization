@@ -5,6 +5,7 @@ import ipaddress
 import json
 import mimetypes
 import socket
+import sqlite3
 import urllib.parse
 from datetime import datetime
 from http import HTTPStatus
@@ -29,6 +30,34 @@ STATIC_TYPES = {
     ".svg": "image/svg+xml",
 }
 LITERAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+def _insights_date(query: dict[str, list[str]]) -> str | None:
+    value = _first(query, "date")
+    if value is not None:
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("报告日期无效") from None
+        if value != parsed.isoformat() or len(query["date"]) != 1:
+            raise ValueError("报告日期无效")
+    return value
+
+
+def _daily_queue(paths: ArchivePaths, report_date: str | None) -> dict[str, Any]:
+    # The scheduler is optional. Never return stored envelopes or internal
+    # exceptions, and keep previously published reports available on failure.
+    try:
+        from .daily_worker import worker_status
+
+        status = worker_status(paths, report_date)
+        return {k: status[k] for k in (
+            "enabled", "report_date", "state", "reason", "next_check_at",
+            "completed_parts", "total_parts", "latest_published_date",
+            "overdue", "estimated_minutes", "queue_seconds_observed", "model_seconds_observed", "timed_jobs",
+        ) if k in status}
+    except (ImportError, OSError, ValueError, sqlite3.Error):
+        return {"state": "unavailable", "report_date": report_date}
 
 
 def is_loopback_host(host: str) -> bool:
@@ -135,9 +164,11 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/insights/status":
                 database = self._insights_database()
                 if database is not None:
+                    report_date = _insights_date(query)
                     self._json(
                         {
                             **database.status(),
+                            "daily_queue": _daily_queue(self.server.paths, report_date),
                             "schedule": self.server.insights_schedule,
                             "backfill": public_backfill_status(
                                 self.server.paths.insights_backfill_state
@@ -160,11 +191,22 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/insights/daily":
                 database = self._insights_database()
                 if database is not None:
-                    item = database.latest_report(_first(query, "date"))
+                    report_date = _insights_date(query)
+                    official = database.strict_daily(report_date) if report_date else None
+                    item = official or database.latest_report(report_date)
                     if item is None:
                         self._json({"error": "尚未生成该日期的每日洞察"}, status=HTTPStatus.NOT_FOUND)
                     else:
-                        self._json({"item": item})
+                        if report_date is None:
+                            official = database.strict_daily(item["report_date"])
+                        report = item.get("report") or {}
+                        mode = (
+                            (item.get("config") or {}).get("analysis_mode")
+                            or report.get("analysis_mode")
+                            or ("historical_backfill" if item.get("trigger") == "historical_backfill" else "daily_current")
+                        )
+                        formal = official is not None and item["id"] == official["id"]
+                        self._json({"item": item, "analysis_mode": mode, "is_formal_daily": formal})
             elif parsed.path == "/api/insights/tasks":
                 database = self._insights_database()
                 if database is not None:
@@ -426,11 +468,21 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         if stale.get("status") != "pending":
             self._json({"error": "该日期没有待刷新的会议证据"}, status=HTTPStatus.CONFLICT)
             return
+        expected = payload.get("expected_snapshot_hash")
+        if expected is not None and expected != stale.get("meeting_snapshot_hash"):
+            self._json({"error": "会议证据再次更新，请重新查看后再确认刷新"}, status=HTTPStatus.CONFLICT)
+            return
         controller = self.server.insights_refresh_controller
         if controller is None:
             self._json({"error": "当前阅读器未启用洞察刷新控制"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
-        if not controller.start(report_date):
+        # Queue the specific revision that the reader confirmed. Older
+        # installations only expose the single-argument CLI controller.
+        if callable(getattr(type(controller), "start_for_snapshot", None)):
+            accepted = controller.start_for_snapshot(report_date, stale["meeting_snapshot_hash"])
+        else:
+            accepted = controller.start(report_date)
+        if not accepted:
             self._json({"error": "已有洞察刷新任务正在运行"}, status=HTTPStatus.CONFLICT)
             return
         self._json({"status": "accepted", "report_date": report_date}, status=HTTPStatus.ACCEPTED)

@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
 from .config import (
@@ -18,6 +18,7 @@ from .config import (
     ArchivePaths,
 )
 from .backfill import load_backfill_state
+from .dispatch_state import DispatchPending
 from .insights_sources import chunk_evidence, extract_daily_sources
 
 
@@ -75,6 +76,8 @@ def _chat_json_with_token_retry(
 
     try:
         return client.chat_json(messages, max_tokens=max_tokens, temperature=temperature)
+    except DispatchPending:
+        raise
     except VMLXRetryableResponseError:
         pass
     except Exception as exc:
@@ -173,6 +176,67 @@ def insights_analysis_config(options: InsightsRunOptions) -> dict[str, Any]:
     }
 
 
+def _select_analysis_run(
+    database: Any,
+    *,
+    run_key: str,
+    resume_id: int | None,
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    """Claim a single concrete attempt, including a retry orphaned before on_run."""
+    prefix = f"{run_key}:retry:"
+    with database.transaction() as con:
+        if resume_id is not None:
+            if type(resume_id) is not int or resume_id <= 0:
+                raise InsightsError("resume_not_found")
+            with database.connection() as reader:
+                row = reader.execute(
+                    "SELECT run_key, status FROM analysis_runs WHERE id=?", (resume_id,)
+                ).fetchone()
+            if row is None:
+                raise InsightsError("resume_not_found")
+            key = str(row["run_key"])
+            if key != run_key and not (key.startswith(prefix) and key[len(prefix):].isdigit()):
+                raise InsightsError("resume_identity_mismatch")
+            # start_run checks the complete immutable request_json against an
+            # existing unique key, including model, source, config and window.
+            try:
+                run = database.start_run(run_key=key, **request)
+            except ValueError as exc:
+                raise InsightsError("resume_identity_mismatch") from exc
+            if run["status"] not in {"running", "success"}:
+                raise InsightsError("resume_not_recoverable")
+            return run
+
+        run = database.start_run(run_key=run_key, **request)
+        if run["status"] == "success":
+            return run
+        reusable = database.find_reusable_run(run)
+        if reusable is not None:
+            return reusable
+        if run["status"] == "running":
+            return run
+        # A worker can exit between committing start_run and recording its ID
+        # in the dispatch database. Never create a second live attempt then.
+        candidates = con.execute(
+            """SELECT run_key FROM analysis_runs
+               WHERE status='running' AND run_key GLOB ? AND request_json=?
+               ORDER BY id DESC LIMIT 2""",
+            (prefix + "*", run["request_json"]),
+        ).fetchall()
+        if candidates:
+            key = str(candidates[0]["run_key"])
+            if len(candidates) != 1 or not key[len(prefix):].isdigit():
+                raise InsightsError("resume_ambiguous")
+            return database.start_run(run_key=key, **request)
+        stamp = int(request["snapshot_at"])
+        while con.execute(
+            "SELECT 1 FROM analysis_runs WHERE run_key=?", (f"{prefix}{stamp}",)
+        ).fetchone():
+            stamp += 1
+        return database.start_run(run_key=f"{prefix}{stamp}", **request)
+
+
 def run_daily_insights(
     archive_database: Any,
     mail_database: Any | None,
@@ -184,6 +248,10 @@ def run_daily_insights(
     now_ms: int | None = None,
     source: dict[str, Any] | None = None,
     meeting_database: Any | None = None,
+    resume_id: int | None = None,
+    on_run: Callable[[int], None] | None = None,
+    before_publish: Callable[[], None] | None = None,
+    meeting_snapshot_hash: str | None = None,
 ) -> dict[str, Any]:
     """Extract, validate and optionally persist one evidence-backed daily report."""
     if options.analysis_mode not in {"daily_current", "historical_backfill"}:
@@ -241,35 +309,23 @@ def run_daily_insights(
 
     run_id: int | None = None
     stored_evidence_ids: dict[str, int] = {}
-    if not options.dry_run:
-        run = insights_database.start_run(
-            trigger=options.trigger,
-            report_date=options.report_date,
-            timezone=options.timezone,
-            window_start=int(source["window"]["start_ms"]),
-            window_end=int(source["window"]["end_ms"]),
-            snapshot_at=now_ms,
-            model_id=options.model,
-            prompt_version=PROMPT_VERSION,
-            source_snapshot_hash=snapshot_hash,
-            run_key=run_key,
-            config=run_config,
-        )
-        if run.get("status") == "success" and isinstance(run.get("report"), dict):
-            _clear_map_checkpoint(options.map_checkpoint_path)
-            if meeting_database is not None and run.get("id") is not None:
-                meeting_database.mark_refreshed(options.report_date, int(run["id"]))
-            return dict(run["report"])
-        reusable = insights_database.find_reusable_run(run)
-        if reusable is not None and isinstance(reusable.get("report"), dict):
-            _clear_map_checkpoint(options.map_checkpoint_path)
-            if meeting_database is not None and reusable.get("id") is not None:
+
+    def after_publish() -> None:
+        _clear_map_checkpoint(options.map_checkpoint_path)
+        if meeting_database is not None and run_id is not None:
+            if meeting_snapshot_hash is None:
+                meeting_database.mark_refreshed(options.report_date, run_id)
+            else:
                 meeting_database.mark_refreshed(
-                    options.report_date, int(reusable["id"])
+                    options.report_date, run_id, expected_snapshot_hash=meeting_snapshot_hash
                 )
-            return dict(reusable["report"])
-        if run.get("status") != "running":
-            run = insights_database.start_run(
+
+    if not options.dry_run:
+        run = _select_analysis_run(
+            insights_database,
+            run_key=run_key,
+            resume_id=resume_id,
+            request=dict(
                 trigger=options.trigger,
                 report_date=options.report_date,
                 timezone=options.timezone,
@@ -279,10 +335,18 @@ def run_daily_insights(
                 model_id=options.model,
                 prompt_version=PROMPT_VERSION,
                 source_snapshot_hash=snapshot_hash,
-                run_key=f"{run_key}:retry:{now_ms}",
                 config=run_config,
-            )
+            ),
+        )
         run_id = int(run["id"])
+        if on_run is not None:
+            on_run(run_id)
+        _call_optional(client, "bind_run", run_id)
+        if run["status"] == "success":
+            if before_publish is not None:
+                before_publish()
+            after_publish()
+            return dict(run["report"])
         for item in evidence:
             stored = insights_database.add_evidence(
                 run_id,
@@ -348,6 +412,7 @@ def run_daily_insights(
                         observations.extend(cached_observations)
                         continue
                 try:
+                    _call_optional(client, "bind_call", f"map:{chunk_id}")
                     value = _chat_json_with_token_retry(
                         client,
                         [
@@ -378,6 +443,8 @@ def run_daily_insights(
                         _write_map_checkpoint(
                             options.map_checkpoint_path, run_key, checkpoint
                         )
+                except DispatchPending:
+                    raise
                 except Exception as exc:
                     failed_chunks.append(chunk_id)
                     chunk_failures.append(
@@ -385,17 +452,24 @@ def run_daily_insights(
                     )
 
             if report is None:
-                if not observations and not failed_chunks:
+                if failed_chunks:
+                    # Do not spend a reduce request on incomplete inputs.
+                    report = deterministic_report(source, model_status="partial")
+                elif not observations:
                     report = deterministic_report(source, model_status="not_required")
                     report["degraded"] = False
                     report.pop("degraded_reason", None)
                 else:
-                    report = _reduce_report(
+                    report = _reduce_with_checkpoint(
                         client,
                         observations,
                         evidence_by_id,
                         source,
                         options.max_output_tokens,
+                        checkpoint=checkpoint,
+                        path=options.map_checkpoint_path,
+                        run_key=run_key,
+                        run_id=run_id,
                     )
                 report["model_status"] = (
                     "not_required"
@@ -494,15 +568,26 @@ def run_daily_insights(
                 )
 
         if run_id is not None:
+            if publishable and before_publish is not None:
+                before_publish()
             with insights_database.transaction():
+                # A manual refresh can commit after the preflight and before
+                # this write lock. Let the scheduler reconcile that publication
+                # before we apply any observations or advance the active date.
+                if (
+                    publishable
+                    and on_run is not None
+                    and options.trigger == "scheduled"
+                    and options.analysis_mode == "daily_current"
+                    and insights_database.strict_daily(options.report_date) is not None
+                ):
+                    raise DispatchPending("newer_published", 5)
                 finalize()
         else:
             finalize()
-        if publishable:
-            _clear_map_checkpoint(options.map_checkpoint_path)
-            if meeting_database is not None and run_id is not None:
-                meeting_database.mark_refreshed(options.report_date, run_id)
-        return report
+    except DispatchPending:
+        # The central job can still be active. Resume this exact attempt.
+        raise
     except Exception as exc:
         if run_id is not None:
             insights_database.finish_run(
@@ -513,6 +598,11 @@ def run_daily_insights(
                 activate=False,
             )
         raise
+    # The report and projections are committed. A failure in post-commit
+    # bookkeeping is recoverable by re-entering the success branch above.
+    if publishable:
+        after_publish()
+    return report
 
 
 def deterministic_report(source: dict[str, Any], *, model_status: str) -> dict[str, Any]:
@@ -772,6 +862,48 @@ def _compact_reduce_observations(
     ]
 
 
+def _reduce_with_checkpoint(
+    client: Any,
+    observations: list[dict[str, Any]],
+    evidence_by_id: dict[str, dict[str, Any]],
+    source: dict[str, Any],
+    max_tokens: int,
+    *,
+    checkpoint: dict[str, Any],
+    path: Path | None,
+    run_key: str,
+    run_id: int | None,
+) -> dict[str, Any]:
+    """Keep a validated reduction across dispatch and pre-publication waits."""
+    if path is None or run_id is None:
+        return _reduce_report(client, observations, evidence_by_id, source, max_tokens)
+    signature = _stable_hash({"run_id": run_id, "observations": observations})
+    cached = checkpoint.get("reduce")
+    if isinstance(cached, dict) and cached.get("signature") == signature:
+        value = cached.get("report")
+        if isinstance(value, dict) and cached.get("digest") == _stable_hash(value):
+            visible = {
+                key: evidence_by_id[key]
+                for item in observations
+                for key in item["evidence_ids"]
+                if key in evidence_by_id
+            }
+            verified = _validated_reducer_report(value, visible)
+            for field in ("reduce_retries", "reduce_compaction"):
+                if field in value:
+                    verified[field] = value[field]
+            return verified
+    result = _reduce_report(client, observations, evidence_by_id, source, max_tokens)
+    if not result.get("degraded"):
+        checkpoint["reduce"] = {
+            "signature": signature,
+            "digest": _stable_hash(result),
+            "report": result,
+        }
+        _write_map_checkpoint(path, run_key, checkpoint)
+    return result
+
+
 def _reduce_report(
     client: Any,
     observations: list[dict[str, Any]],
@@ -818,6 +950,7 @@ def _reduce_report(
         attempts = 1 if index == 0 and len(inputs) > 1 else 2
         for attempt in range(attempts):
             try:
+                _call_optional(client, "bind_call", f"reduce:{index}:{attempt}")
                 value = _chat_json_with_token_retry(
                     client,
                     messages,
@@ -830,6 +963,8 @@ def _reduce_report(
                 if compaction is not None and len(current) == compaction["used_observations"]:
                     report["reduce_compaction"] = compaction
                 return report
+            except DispatchPending:
+                raise
             except Exception as exc:
                 failure_codes.append(_reduce_failure_code(exc))
                 if attempt == 0 and attempts > 1:
@@ -1509,6 +1644,8 @@ def _write_map_checkpoint(path: Path, run_key: str, value: Mapping[str, Any]) ->
         "run_key": run_key,
         "chunks": dict(value.get("chunks") or {}),
     }
+    if "reduce" in value:
+        payload["reduce"] = value["reduce"]
     _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 

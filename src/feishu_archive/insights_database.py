@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -700,23 +701,111 @@ class InsightsDatabase:
                 ),
             )
 
-            active = con.execute(
-                "SELECT id, started_at FROM analysis_runs WHERE is_active=1"
-            ).fetchone()
-            should_activate = activate_requested and (
-                active is None
-                or (int(current["started_at"]), run_id)
-                >= (int(active["started_at"]), int(active["id"]))
-            )
-            if should_activate:
-                con.execute("UPDATE analysis_runs SET is_active=0 WHERE is_active=1")
-                con.execute(
-                    "UPDATE analysis_runs SET is_active=1 WHERE id=?", (run_id,)
-                )
+            if activate_requested:
+                mode = _mapping(current["config_json"]).get("analysis_mode")
+                if mode == "daily_current":
+                    self.promote_daily(run_id)
+                elif not mode and not report_value.get("analysis_mode") and (
+                    current["trigger"] != "historical_backfill"
+                ):
+                    # Legacy API callers have no model/coverage contract. They
+                    # still participate in the date-first homepage ordering.
+                    self._activate_if_newer(con, current)
             row = con.execute(
                 "SELECT * FROM analysis_runs WHERE id=?", (run_id,)
             ).fetchone()
             return self._run_with_citations(con, row)
+
+    @staticmethod
+    def _activate_if_newer(con: sqlite3.Connection, row: sqlite3.Row) -> bool:
+        """With the write lock held, never trade a newer day for a later run."""
+        active = con.execute(
+            "SELECT id, report_date, started_at FROM analysis_runs WHERE is_active=1"
+        ).fetchone()
+        if active is not None:
+            if active["id"] == row["id"]:
+                return True
+            if (row["report_date"], row["started_at"], row["id"]) < (
+                active["report_date"], active["started_at"], active["id"]
+            ):
+                return False
+        con.execute("UPDATE analysis_runs SET is_active=0 WHERE is_active=1")
+        con.execute("UPDATE analysis_runs SET is_active=1 WHERE id=?", (row["id"],))
+        return True
+
+    @staticmethod
+    def _is_published_daily(row: sqlite3.Row) -> bool:
+        """Only an explicit, complete daily publication can close a missing date."""
+        day = row["report_date"]
+        if row["status"] != "success" or row["trigger"] == "historical_backfill":
+            return False
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                return False
+            config = _mapping(row["config_json"])
+            report = _mapping(row["report_json"])
+            coverage = _mapping(row["coverage_json"])
+            stats = _mapping(row["stats_json"])
+        except ValueError:
+            return False
+        embedded = report.get("coverage", coverage)
+        return (
+            config.get("analysis_mode") == "daily_current"
+            and report.get("analysis_mode", "daily_current") == "daily_current"
+            and report.get("report_date", day) == day
+            and report.get("published") is True
+            and isinstance(embedded, dict)
+            and embedded.get("complete") is True
+            and coverage.get("complete", True) is True
+            and not coverage.get("blocking_issues")
+            and not embedded.get("blocking_issues")
+            and report.get("model_status") in ("success", "not_required")
+            and not report.get("degraded")
+            and not any(
+                obj.get(key)
+                for obj in (report, stats)
+                for key in ("failed_chunks", "chunk_failures", "reduce_failure")
+            )
+        )
+
+    def _daily_candidate(
+        self, con: sqlite3.Connection, day: str, *, include_newer: bool = False
+    ) -> sqlite3.Row | None:
+        # Sort only the keys. Reports can be large, and a historical or
+        # malformed success must not conceal the last valid daily version.
+        comparison = ">=" if include_newer else "="
+        ids = con.execute(
+            f"""SELECT id FROM analysis_runs
+                WHERE report_date {comparison} ? AND status='success'
+                ORDER BY report_date DESC, started_at DESC, id DESC""",
+            (day,),
+        )
+        for item in ids:
+            row = con.execute(
+                "SELECT * FROM analysis_runs WHERE id=?", (item["id"],)
+            ).fetchone()
+            if row is not None and self._is_published_daily(row):
+                return row
+        return None
+
+    def strict_daily(self, report_date: str) -> dict[str, Any] | None:
+        """Return the latest valid official version, without a history fallback."""
+        with self.connection() as con:
+            row = self._daily_candidate(con, str(report_date))
+            return self._run_with_citations(con, row) if row is not None else None
+
+    def promote_daily(self, run_id: int) -> bool:
+        """Activate only the latest official daily. Safe to retry after commit."""
+        with self.transaction() as con:
+            row = con.execute(
+                "SELECT * FROM analysis_runs WHERE id=?", (run_id,)
+            ).fetchone()
+            if row is None or not self._is_published_daily(row):
+                return False
+            newest = self._daily_candidate(con, row["report_date"], include_newer=True)
+            if newest is None or newest["id"] != row["id"]:
+                return False
+            return self._activate_if_newer(con, row)
 
     def latest_report(self, report_date: str | None = None) -> dict[str, Any] | None:
         with self.connection() as con:

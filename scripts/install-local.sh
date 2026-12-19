@@ -74,6 +74,12 @@ if [ -z "$INSTALL_INSIGHTS" ]; then
   fi
 fi
 
+if [ -f "$ARCHIVE_DIR/deploy-backups/insights-v21-current.json" ] || \
+   [ -f "$HOME/Library/LaunchAgents/$SERVICE_LABEL-insights-worker.plist" ]; then
+  echo "检测到统一调度。请使用 scripts/deploy-insights-v21.sh status 查看状态，避免双重启动。" >&2
+  exit 1
+fi
+
 restore_plist() {
   backup_name=$1
   destination=$2

@@ -425,6 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     insights_configure.add_argument("--bearer-token-stdin", action="store_true", required=True)
 
+    worker = subparsers.add_parser("insights-worker", help="统一调度日报、授权刷新和历史回填")
+    actions = worker.add_mutually_exclusive_group(required=True)
+    for action in ("loop", "once", "preflight", "status", "safe-stop-check"):
+        actions.add_argument("--" + action, action="store_true")
+    worker.add_argument("--date", dest="report_date")
+
     insights_run = subparsers.add_parser(
         "insights-run",
         help="生成指定自然日的本机每日洞察",
@@ -615,6 +621,30 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     paths = archive_paths(args.archive_dir)
+    if args.command == "insights-worker":
+        from .daily_worker import command
+        command(paths, args)
+        return
+    if args.command in ("insights-backfill-step", "insights-run", "serve"):
+        from .daily_worker import QueueRefreshController, enqueue, worker_enabled
+
+        if worker_enabled(paths) and args.command != "serve":
+            if args.command == "insights-backfill-step":
+                print('{"outcome":"deferred","reason":"managed_by_worker"}')
+                return
+            if not args.dry_run:
+                if (args.no_model or args.no_activate or args.provider != DEFAULT_INSIGHTS_PROVIDER or
+                        args.model not in (None, DEFAULT_QWEN214_MODEL) or
+                        args.timezone != DEFAULT_INSIGHTS_TIMEZONE or args.max_chunk_chars):
+                    parser.error("统一调度已启用，仅接受默认配置的完整日报")
+                day = args.report_date or _yesterday(args.timezone)
+                accepted = enqueue(paths, day, manual=not args.scheduled)
+                print(json.dumps({"report_date": day, "accepted": accepted}))
+                if not accepted:
+                    raise SystemExit(75)
+                return
+            if not args.no_model:
+                parser.error("统一调度已启用，预览请使用 --dry-run --no-model")
     database: ArchiveDatabase | None = None
     mail_database: MailDatabase | None = None
     meeting_database: MeetingRecordsDatabase | None = None
@@ -1157,6 +1187,8 @@ def main(argv: list[str] | None = None) -> None:
                 model=str(refresh_provider["model"]),
                 local_port=int(refresh_provider["local_port"]),
             )
+            if worker_enabled(paths):
+                insights_refresh_controller = QueueRefreshController(paths)
             insights_unavailable_reason: str | None = None
             try:
                 mail_session_manager = ReaderSessionManager(
@@ -1359,13 +1391,16 @@ def _run_insights_backfill_step(
     *,
     min_idle_seconds: int | None = None,
     meeting_database: MeetingRecordsDatabase | None = None,
+    dispatch_client: Any | None = None,
 ) -> dict[str, Any]:
     """Run at most one historical date and emit metadata-only progress.
 
     ``min_idle_seconds`` overrides the engine idle threshold for this step.
     The resident loop uses it to apply the full cooldown only after external
     engine activity, and a short settle after a step that occupied the engine
-    itself.
+    itself. The optional asynchronous client has already reconciled earlier
+    requests and yields via DispatchPending after at most one submission.
+    Only an existing initialized campaign may use that path.
     """
 
     provider_fields = {
@@ -1389,6 +1424,13 @@ def _run_insights_backfill_step(
         _apply_insights_provider_args(args, lane="backfill")
     if not hasattr(args, "identity_file"):
         args.identity_file = DEFAULT_VMLX_IDENTITY_FILE
+    if dispatch_client is not None and (
+        args.provider != INSIGHTS_PROVIDER_QWEN214
+        or args.model != DEFAULT_QWEN214_MODEL
+        or args.structured_output_version != DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION
+        or getattr(dispatch_client, "lane", "backfill") != "backfill"
+    ):
+        return _backfill_step_skip_result("review", "history_provider_mismatch")
 
     idle_threshold = (
         args.minimum_idle_seconds if min_idle_seconds is None else int(min_idle_seconds)
@@ -1436,6 +1478,18 @@ def _run_insights_backfill_step(
             time.monotonic() + scheduled_step_seconds if args.scheduled else None
         )
 
+        if dispatch_client is not None:
+            try:
+                prior = load_backfill_state(paths.insights_backfill_state)
+            except ValueError:
+                return _backfill_step_skip_result("review", "history_state_invalid")
+            if (
+                not prior or not prior.get("campaign_id")
+                or prior.get("projection_initialized") is not True
+                or prior.get("projection_reset_required") is not False
+            ):
+                return _backfill_step_skip_result("review", "history_projection_review")
+
         bounds = archive_history_bounds(
             database, mail_database, args.timezone, meeting_database
         )
@@ -1464,8 +1518,7 @@ def _run_insights_backfill_step(
             activate=False,
             include_carryover=False,
         )
-        state = ensure_backfill_state(
-            paths.insights_backfill_state,
+        campaign = dict(
             oldest_date=str(oldest),
             newest_date=newest,
             timezone=args.timezone,
@@ -1477,6 +1530,25 @@ def _run_insights_backfill_step(
             archive_bounds=bounds,
             extend_newest=True,
         )
+        if dispatch_client is None:
+            state = ensure_backfill_state(paths.insights_backfill_state, **campaign)
+        else:
+            # ensure_backfill_state writes immediately, even when an older
+            # source or incompatible configuration starts a new campaign.
+            # Preview on a private copy. Only normal progress/defer handlers
+            # below may persist the existing campaign to the real cursor.
+            from tempfile import TemporaryDirectory
+
+            with TemporaryDirectory(dir=paths.insights_backfill_state.parent) as tmp:
+                preview = Path(tmp) / "campaign.json"
+                shutil.copyfile(paths.insights_backfill_state, preview)
+                state = ensure_backfill_state(preview, **campaign)
+            if (
+                state.get("campaign_id") != prior["campaign_id"]
+                or state.get("projection_initialized") is not True
+                or state.get("projection_reset_required") is not False
+            ):
+                return _backfill_step_skip_result("review", "history_projection_review")
         reusable_source: dict[str, Any] | None = None
         audit_date = state.get("audit_next_date")
         if state.get("next_date") is None and audit_date:
@@ -1502,6 +1574,12 @@ def _run_insights_backfill_step(
                 )
                 return _backfill_step_result(state, outcome="deferred")
             audit_identity = insights_run_identity(audit_source, audit_options)
+            if dispatch_client is not None and (
+                (state.get("source_snapshot_hashes") or {}).get(audit_date)
+                != audit_identity["source_snapshot_hash"]
+            ):
+                # The legacy audit intentionally resets a changed campaign.
+                return _backfill_step_skip_result("review", "history_snapshot_review")
             state = record_backfill_audit(
                 paths.insights_backfill_state,
                 state,
@@ -1530,6 +1608,11 @@ def _run_insights_backfill_step(
             include_carryover=False,
             map_checkpoint_path=checkpoint_path,
         )
+        meeting_hash = (
+            meeting_database.snapshot_hash(report_date)
+            if dispatch_client is not None and meeting_database is not None
+            else None
+        )
         source = reusable_source or extract_daily_sources(
             database, mail_database, report_date, args.timezone, meeting_database
         )
@@ -1554,6 +1637,8 @@ def _run_insights_backfill_step(
 
         identity = insights_run_identity(source, run_options)
         if state.get("projection_reset_required"):
+            if dispatch_client is not None:
+                return _backfill_step_skip_result("review", "history_projection_review")
             include_current = True
             try:
                 reset_summary = insights_database.reset_machine_projections(
@@ -1589,6 +1674,10 @@ def _run_insights_backfill_step(
             report_requirements={"published": True},
         )
         daily_report = (daily_coverage or {}).get("report") or {}
+        if dispatch_client is not None:
+            formal = insights_database.strict_daily(report_date)
+            if (formal or {}).get("id") != (daily_coverage or {}).get("id"):
+                return _backfill_step_skip_result("review", "history_daily_version_review")
         if (
             daily_coverage is not None
             and daily_report.get("model_status") in {"success", "not_required"}
@@ -1596,7 +1685,8 @@ def _run_insights_backfill_step(
             try:
                 # Repair the narrow crash window where the successful DB run
                 # committed before its JSON/Markdown files were exported.
-                export_report(paths, dict(daily_report))
+                if dispatch_client is None:
+                    export_report(paths, dict(daily_report))
                 if bool(
                     (state.get("last_projection_reset") or {}).get(
                         "include_current"
@@ -1635,6 +1725,15 @@ def _run_insights_backfill_step(
         )
         if existing is not None:
             existing_report = dict(existing.get("report") or {})
+            if dispatch_client is not None and (
+                existing_report.get("analysis_mode") != BACKFILL_ANALYSIS_MODE
+                or existing_report.get("report_date") != report_date
+                or existing_report.get("published") is not True
+                or existing_report.get("model_status") not in {"success", "not_required"}
+                or not (existing_report.get("coverage") or {}).get("complete")
+                or existing_report.get("failed_chunks")
+            ):
+                return _backfill_step_skip_result("review", "history_cached_report_invalid")
             try:
                 export_report(paths, existing_report)
                 if bool(
@@ -1668,7 +1767,38 @@ def _run_insights_backfill_step(
 
         health_summary: dict[str, Any] = {}
         report: dict[str, Any]
-        if not source.get("evidence"):
+        if dispatch_client is not None:
+            from .dispatch_state import DispatchPending
+
+            def verify_history_source() -> None:
+                current_source = extract_daily_sources(
+                    database, mail_database, report_date, args.timezone, meeting_database
+                )
+                if (
+                    not (current_source.get("coverage") or {}).get("complete")
+                    or insights_run_identity(current_source, run_options)["source_snapshot_hash"]
+                    != identity["source_snapshot_hash"]
+                    or (meeting_database is not None and (
+                        meeting_database.snapshot_hash(report_date) != meeting_hash
+                        or meeting_database.stale_status(report_date).get("status") == "pending"
+                    ))
+                    or insights_database.strict_daily(report_date) is not None
+                ):
+                    raise DispatchPending("history_source_changed", 60)
+
+            # Pending submissions must reach the scheduler without changing
+            # the cursor, producing a partial run or consuming a model retry.
+            report = run_daily_insights(
+                database, mail_database, insights_database, paths, run_options,
+                client=dispatch_client, source=source, meeting_database=meeting_database,
+                meeting_snapshot_hash=meeting_hash, before_publish=verify_history_source,
+            )
+            if (
+                report.get("analysis_mode") != BACKFILL_ANALYSIS_MODE
+                or report.get("report_date") != report_date
+            ):
+                return _backfill_step_skip_result("review", "history_report_mismatch")
+        elif not source.get("evidence"):
             # The report engine recognizes an empty, complete day without making
             # a model request.  A non-None sentinel keeps that path publishable.
             try:
