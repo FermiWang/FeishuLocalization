@@ -600,6 +600,46 @@ class InsightsDatabaseTests(unittest.TestCase):
 
         self.assertEqual(match["id"], compatible["id"])
 
+    def test_reduce_degraded_streak_stops_at_provider_identity_change(self) -> None:
+        def partial(key: str, provider: str) -> None:
+            run = self.database.start_run(
+                run_key=key,
+                report_date="2026-08-13",
+                timezone="Asia/Shanghai",
+                model_id="same-model",
+                prompt_version="v4",
+                config={
+                    "provider": provider,
+                    "structured_output_version": "json-v1",
+                    "analysis_mode": "historical_backfill",
+                    "activate": False,
+                    "include_carryover": False,
+                },
+            )
+            self.database.finish_run(
+                run["id"],
+                status="partial",
+                report={"reduce_failure": {"attempts": ["invalid_json"]}},
+            )
+
+        partial("qwen-old", "qwen214")
+        partial("legacy-middle", "vmlx179")
+        partial("qwen-new", "qwen214")
+        result = self.database.consecutive_reduce_degraded_partials(
+            report_date="2026-08-13",
+            timezone="Asia/Shanghai",
+            model_id="same-model",
+            prompt_version="v4",
+            config_requirements={
+                "provider": "qwen214",
+                "structured_output_version": "json-v1",
+                "analysis_mode": "historical_backfill",
+                "activate": False,
+                "include_carryover": False,
+            },
+        )
+        self.assertEqual(result["streak"], 1)
+
     def test_projection_reset_removes_only_selected_machine_rows(self) -> None:
         legacy = self.database.upsert_task_observation(
             {"task": {"task_key": "legacy", "title": "旧任务"}, "observed_at": 1}

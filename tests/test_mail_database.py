@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from feishu_archive import mail_database as mail_database_module
 from feishu_archive.mail_database import MAIL_SCHEMA_VERSION, MailDatabase
 
 
@@ -69,6 +70,24 @@ class MailDatabaseTests(unittest.TestCase):
             con.execute(f"PRAGMA user_version={MAIL_SCHEMA_VERSION + 1}")
         with self.assertRaisesRegex(RuntimeError, "高于程序支持版本"):
             MailDatabase(future_path).initialize()
+
+        legacy_path = Path(self.temp.name) / "legacy-v1.sqlite3"
+        with sqlite3.connect(legacy_path) as con:
+            con.executescript(mail_database_module._MIGRATIONS[1])
+            con.execute("PRAGMA user_version=1")
+            con.execute(
+                """
+                INSERT INTO sync_runs(trigger, started_at, finished_at, status)
+                VALUES ('scheduled', 100, 200, 'success')
+                """
+            )
+        legacy = MailDatabase(legacy_path)
+        legacy.initialize()
+        migrated = legacy.latest_sync_run()
+        self.assertEqual(legacy.schema_version(), 2)
+        self.assertEqual(migrated["stage"], "sync")
+        self.assertEqual(migrated["coverage_scope"], "legacy_unknown")
+        self.assertIsNone(migrated["error_class"])
 
     def test_mailbox_and_folder_upserts_are_normalized_and_idempotent(self) -> None:
         same_id = self.database.upsert_mailbox(
@@ -337,6 +356,199 @@ class MailDatabaseTests(unittest.TestCase):
         self.assertEqual(status["latest_sync"]["status"], "success")
         self.assertEqual(self.database.integrity_check(), "ok")
         self.assertIsNotNone(self.database.get_message(message_id))
+
+    def test_recovery_plan_separates_content_gap_and_unresolved_attachments(self) -> None:
+        day_ms = 24 * 60 * 60 * 1000
+        covered_through = 1_800_000_000_000
+        self.database.set_sync_state(
+            self.mailbox_id,
+            "folder:INBOX",
+            page_token="preserved-cursor",
+            status="success",
+        )
+        usable_run = self.database.start_sync_run(
+            self.mailbox_id,
+            "scheduled",
+            window_end=covered_through,
+            coverage_scope="all_folders",
+        )
+        self.database.finish_sync_run(
+            usable_run,
+            status="partial",
+            error=(
+                "邮件 opaque-id 的附件因磁盘阈值未下载\n"
+                "邮件 second-id 的附件按参数跳过"
+            ),
+            stage="complete",
+            error_class="partial",
+            attachments_skipped=1,
+        )
+        self.database.upsert_message(
+            self.mailbox_id,
+            self.message(
+                "attachment-gap",
+                date=covered_through - 5 * day_ms,
+                internal_date=covered_through - 5 * day_ms,
+            ),
+        )
+        incomplete_content_run = self.database.start_sync_run(
+            self.mailbox_id,
+            "scheduled",
+            window_end=covered_through + 2 * day_ms,
+            coverage_scope="all_folders",
+        )
+        self.database.finish_sync_run(
+            incomplete_content_run,
+            status="partial",
+            error="邮件 opaque-id 的 HTML 正文未保存：容量不足",
+            stage="complete",
+            error_class="partial",
+        )
+        selected_run = self.database.start_sync_run(
+            self.mailbox_id,
+            "manual",
+            window_end=covered_through + 3 * day_ms,
+            coverage_scope="selected_folders",
+        )
+        self.database.finish_sync_run(selected_run, status="success", stage="complete")
+
+        plan = self.database.recovery_plan(
+            self.mailbox_id,
+            now_ms=covered_through + 3 * day_ms,
+            safety_days=1,
+        )
+        self.assertEqual(plan["content"]["last_usable_run_id"], usable_run)
+        self.assertEqual(plan["content"]["covered_through"], covered_through)
+        self.assertEqual(plan["content"]["recommended_days"], 4)
+        self.assertEqual(plan["content"]["incomplete_attempts_after_coverage"], 2)
+        self.assertEqual(plan["attachments"]["unresolved"], 1)
+        self.assertEqual(plan["attachments"]["recommended_days"], 9)
+        self.assertEqual(plan["latest_attempt"]["coverage_scope"], "selected_folders")
+        self.assertEqual(
+            self.database.get_sync_state(self.mailbox_id, "folder:INBOX")["page_token"],
+            "preserved-cursor",
+        )
+
+    def test_recovery_plan_requires_a_continuous_bridge_between_usable_runs(self) -> None:
+        day_ms = 24 * 60 * 60 * 1000
+        old_end = 1_800_000_000_000
+        now_ms = old_end + 79 * day_ms
+        old_run = self.database.start_sync_run(
+            self.mailbox_id,
+            "scheduled",
+            window_start=old_end - 2 * day_ms,
+            window_end=old_end,
+            coverage_scope="all_folders",
+        )
+        self.database.finish_sync_run(old_run, status="success", stage="complete")
+        latest_day = self.database.start_sync_run(
+            self.mailbox_id,
+            "manual",
+            window_start=now_ms - day_ms,
+            window_end=now_ms,
+            coverage_scope="all_folders",
+        )
+        self.database.finish_sync_run(latest_day, status="success", stage="complete")
+
+        gapped = self.database.recovery_plan(
+            self.mailbox_id,
+            now_ms=now_ms,
+            safety_days=1,
+        )["content"]
+        self.assertEqual(gapped["covered_from"], old_end - 2 * day_ms)
+        self.assertEqual(gapped["covered_through"], old_end)
+        self.assertEqual(gapped["last_usable_run_id"], old_run)
+        self.assertTrue(gapped["has_gap"])
+        self.assertEqual(gapped["discontinuous_run_ids"], [latest_day])
+        self.assertEqual(gapped["discontinuous_run_count"], 1)
+        self.assertEqual(gapped["incomplete_attempts_after_coverage"], 1)
+        self.assertEqual(gapped["recommended_days"], 80)
+
+        bridge = self.database.start_sync_run(
+            self.mailbox_id,
+            "manual",
+            window_start=now_ms - 83 * day_ms,
+            window_end=now_ms,
+            coverage_scope="all_folders",
+        )
+        self.database.finish_sync_run(bridge, status="success", stage="complete")
+
+        repaired = self.database.recovery_plan(
+            self.mailbox_id,
+            now_ms=now_ms,
+            safety_days=1,
+        )["content"]
+        self.assertEqual(repaired["covered_from"], now_ms - 83 * day_ms)
+        self.assertEqual(repaired["covered_through"], now_ms)
+        self.assertEqual(repaired["last_usable_run_id"], bridge)
+        self.assertFalse(repaired["has_gap"])
+        self.assertEqual(repaired["discontinuous_run_ids"], [])
+        self.assertEqual(repaired["discontinuous_run_count"], 0)
+        self.assertEqual(repaired["incomplete_attempts_after_coverage"], 0)
+        self.assertEqual(repaired["recommended_days"], 1)
+
+    def test_preflight_run_binding_preserves_success_history_and_cursor(self) -> None:
+        self.database.set_sync_state(
+            self.mailbox_id,
+            "folder:INBOX",
+            page_token="keep-me",
+            status="success",
+        )
+        historical = self.database.start_sync_run(
+            self.mailbox_id,
+            "scheduled",
+            window_end=123,
+        )
+        self.database.finish_sync_run(historical, status="success", stage="complete")
+        attempt = self.database.start_sync_run(
+            None,
+            "scheduled",
+            window_end=456,
+            stage="authorization",
+        )
+        self.database.bind_sync_run_mailbox(
+            attempt,
+            self.mailbox_id,
+            stage="archive_metadata",
+        )
+        self.database.finish_sync_run(
+            attempt,
+            status="error",
+            stage="sync",
+            error_class="feishu_http_400",
+            error="飞书邮箱 API 请求失败（HTTP 400）",
+        )
+        unbound_attempt = self.database.start_sync_run(
+            None,
+            "scheduled",
+            window_end=789,
+            stage="authorization",
+        )
+        self.database.finish_sync_run(
+            unbound_attempt,
+            status="error",
+            stage="authorization",
+            error_class="oauth_invalid_grant",
+            error="邮箱 OAuth 授权已失效（HTTP 400, Feishu code 20037）",
+        )
+
+        with self.database.connection() as con:
+            old = con.execute("SELECT * FROM sync_runs WHERE id=?", (historical,)).fetchone()
+        self.assertEqual(old["status"], "success")
+        self.assertEqual(
+            self.database.latest_sync_run(self.mailbox_id)["id"],
+            unbound_attempt,
+        )
+        self.assertEqual(
+            self.database.recovery_plan(self.mailbox_id, now_ms=1_000)["content"][
+                "incomplete_attempts_after_coverage"
+            ],
+            2,
+        )
+        self.assertEqual(
+            self.database.get_sync_state(self.mailbox_id, "folder:INBOX")["page_token"],
+            "keep-me",
+        )
 
 
 if __name__ == "__main__":

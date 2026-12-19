@@ -12,6 +12,9 @@ from typing import Any, Callable
 from datetime import date
 
 from .config import (
+    DEFAULT_INSIGHTS_MODEL,
+    DEFAULT_INSIGHTS_PROVIDER,
+    DEFAULT_QWEN214_DAILY_LOCAL_PORT,
     DEFAULT_INCREMENTAL_DAYS,
     DEFAULT_MAIL_INITIAL_DAYS,
     DEFAULT_MAIL_OVERLAP_DAYS,
@@ -19,6 +22,7 @@ from .config import (
     DEFAULT_MAX_ATTACHMENT_BYTES,
     DEFAULT_MAX_MAIL_ATTACHMENT_BYTES,
     DEFAULT_MAX_MAIL_BYTES,
+    INSIGHTS_PROVIDERS,
     ArchivePaths,
 )
 from .database import ArchiveDatabase
@@ -60,8 +64,25 @@ class SyncFileLock:
 class BackgroundInsightsRefreshController:
     """Run a human-confirmed historical refresh in a separate CLI process."""
 
-    def __init__(self, paths: ArchivePaths, executable: str | None = None) -> None:
+    def __init__(
+        self,
+        paths: ArchivePaths,
+        executable: str | None = None,
+        *,
+        provider: str = DEFAULT_INSIGHTS_PROVIDER,
+        model: str = DEFAULT_INSIGHTS_MODEL,
+        local_port: int = DEFAULT_QWEN214_DAILY_LOCAL_PORT,
+    ) -> None:
         self.paths = paths
+        if provider not in INSIGHTS_PROVIDERS:
+            raise ValueError("insights refresh provider is invalid")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("insights refresh model is invalid")
+        if isinstance(local_port, bool) or not isinstance(local_port, int) or not 1 <= local_port <= 65535:
+            raise ValueError("insights refresh local port is invalid")
+        self.provider = provider
+        self.model = model.strip()
+        self.local_port = local_port
         if executable is not None:
             candidate = Path(executable).expanduser().resolve()
             if not candidate.is_file() or not os.access(candidate, os.X_OK):
@@ -104,6 +125,10 @@ class BackgroundInsightsRefreshController:
         command = [
             *self.command_prefix, "--archive-dir", str(self.paths.root),
             "insights-run", "--date", report_date,
+            "--provider", self.provider,
+            "--model", self.model,
+            "--local-port", str(self.local_port),
+            "--no-activate",
         ]
         try:
             with log_path.open("a", encoding="utf-8") as log:

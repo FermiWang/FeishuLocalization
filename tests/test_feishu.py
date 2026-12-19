@@ -30,6 +30,29 @@ class RecordingClient(FeishuClient):
 
 
 class FeishuClientTests(unittest.TestCase):
+    def test_oauth_http_error_explains_expired_grant_without_echoing_secrets(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"code":20037,"error":"invalid_grant",'
+                       b'"error_description":"refresh_token=do-not-log-me"}'),
+        )
+        parsed = FeishuClient._http_error(error)
+        self.assertEqual(parsed.code, 20037)
+        self.assertEqual(parsed.status, 400)
+        self.assertIn("invalid_grant", str(parsed))
+        self.assertIn("code=20037", str(parsed))
+        self.assertNotIn("do-not-log-me", str(parsed))
+
+    def test_http_error_handles_non_object_json(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://open.feishu.cn/open-apis/test", 502, "Bad Gateway", {},
+            io.BytesIO(b'[]'),
+        )
+        self.assertEqual(FeishuClient._http_error(error).status, 502)
+
     def test_token_namespace_isolates_oauth_for_the_same_app_id(self) -> None:
         store = MemoryTokenStore()
         config = FeishuAppConfig(

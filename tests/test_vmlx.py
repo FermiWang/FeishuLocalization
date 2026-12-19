@@ -137,6 +137,25 @@ class VMLXClientTests(unittest.TestCase):
         self.assertEqual(payload["temperature"], 0.25)
         self.assertEqual(payload["messages"][0]["role"], "user")
 
+    def test_chat_completion_validates_no_thinking_controls(self) -> None:
+        client = VMLXClient(
+            "http://127.0.0.1:11435",
+            opener=RecordingOpener(),
+        )
+        invalid_values = (
+            {"reasoning_effort": ""},
+            {"thinking_token_budget": True},
+            {"thinking_token_budget": -1},
+            {"include_reasoning": 0},
+            {"chat_template_kwargs": []},
+        )
+        for values in invalid_values:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                client.chat_completion(
+                    [{"role": "user", "content": "synthetic"}],
+                    **values,
+                )
+
     def test_chat_response_and_json_content_are_strict(self) -> None:
         client = VMLXClient("http://127.0.0.1:11435", opener=RecordingOpener())
         invalid_completions = (
@@ -256,6 +275,25 @@ class TunnelTests(unittest.TestCase):
         for unsafe in ("-oProxyCommand=bad", "host;command", "user@host"):
             with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
                 build_ssh_tunnel_argv(unsafe, "apple", 11435)
+
+    def test_ssh_argv_allows_only_fixed_qwen214_or_loopback_targets(self) -> None:
+        argv = build_ssh_tunnel_argv(
+            "192.168.100.179",
+            "apple",
+            18137,
+            remote_port=8007,
+            remote_host="192.168.100.214",
+        )
+        self.assertIn("127.0.0.1:18137:192.168.100.214:8007", argv)
+        for remote_host in ("192.168.100.215", "localhost", "evil.invalid"):
+            with self.subTest(remote_host=remote_host), self.assertRaises(ValueError):
+                build_ssh_tunnel_argv(
+                    "192.168.100.179",
+                    "apple",
+                    18137,
+                    remote_port=8007,
+                    remote_host=remote_host,
+                )
 
     def test_ssh_argv_accepts_only_an_existing_explicit_identity_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

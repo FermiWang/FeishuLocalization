@@ -7,7 +7,13 @@ from pathlib import Path
 
 from feishu_archive.config import ArchivePaths
 from feishu_archive.database import ArchiveDatabase
-from feishu_archive.wiki import WIKI_RENDER_VERSION, WikiSyncer, block_text, render_blocks
+from feishu_archive.wiki import (
+    WIKI_ASSET_TOTAL_CAPACITY_ERROR,
+    WIKI_RENDER_VERSION,
+    WikiSyncer,
+    block_text,
+    render_blocks,
+)
 
 
 class FakeResponse(io.BytesIO):
@@ -126,6 +132,39 @@ class FakeWikiClient:
         return FakeResponse(b"fake-pdf", filename="evidence.pdf", content_type="application/pdf")
 
 
+class FlakyWikiClient(FakeWikiClient):
+    def __init__(self, *, fail_media_once: bool = False, fail_file_once: bool = False) -> None:
+        super().__init__()
+        self.fail_media_once = fail_media_once
+        self.fail_file_once = fail_file_once
+
+    def open_drive_media(self, file_token):
+        self.media_opens += 1
+        if self.fail_media_once:
+            self.fail_media_once = False
+            raise TimeoutError("synthetic media read timeout")
+        return FakeResponse(b"fake-png", filename="architecture.png", content_type="image/png")
+
+    def open_drive_file(self, file_token):
+        self.file_opens += 1
+        if self.fail_file_once:
+            self.fail_file_once = False
+            raise TimeoutError("synthetic file read timeout")
+        return FakeResponse(b"fake-pdf", filename="evidence.pdf", content_type="application/pdf")
+
+
+class OversizedFileWikiClient(FakeWikiClient):
+    def open_drive_file(self, file_token):
+        self.file_opens += 1
+        response = FakeResponse(
+            b"oversized-placeholder",
+            filename="oversized.pdf",
+            content_type="application/pdf",
+        )
+        response.headers["Content-Length"] = str(101 * 1024 * 1024)
+        return response
+
+
 class WikiSyncTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
@@ -225,6 +264,138 @@ class WikiSyncTests(unittest.TestCase):
 
         unchanged = WikiSyncer(self.database, None, self.paths).rebuild_views()
         self.assertEqual(unchanged["documents_seen"], 0)
+
+    def test_incremental_sync_retries_docx_asset_transport_error(self) -> None:
+        client = FlakyWikiClient(fail_media_once=True)
+        syncer = WikiSyncer(self.database, client, self.paths)
+
+        first_counts, first_errors = syncer.sync()
+
+        self.assertEqual(first_errors, [])
+        self.assertEqual(first_counts.assets_downloaded, 1)
+        failed_asset = self.database.list_wiki_assets("doc_1")[0]
+        self.assertEqual(failed_asset["status"], "error")
+        self.assertEqual(client.media_opens, 1)
+
+        second_counts, second_errors = syncer.sync()
+
+        self.assertEqual(second_errors, [])
+        self.assertEqual(second_counts.assets_downloaded, 1)
+        recovered_asset = self.database.list_wiki_assets("doc_1")[0]
+        self.assertEqual(recovered_asset["status"], "downloaded")
+        self.assertIsNone(recovered_asset["error"])
+        self.assertEqual(client.media_opens, 2)
+        self.assertEqual(client.file_opens, 1)
+        document = self.database.get_wiki_document("doc_1")
+        self.assertIn("/api/wiki/assets/", document["rendered_html"])
+
+    def test_incremental_sync_retries_metadata_only_file_transport_error(self) -> None:
+        client = FlakyWikiClient(fail_file_once=True)
+        syncer = WikiSyncer(self.database, client, self.paths)
+
+        _, first_errors = syncer.sync()
+
+        self.assertEqual(first_errors, [])
+        document = self.database.get_wiki_document("file_1")
+        self.assertEqual(document["status"], "metadata_only")
+        self.assertEqual(self.database.list_wiki_assets("file_1")[0]["status"], "error")
+
+        second_counts, second_errors = syncer.sync()
+
+        self.assertEqual(second_errors, [])
+        self.assertEqual(second_counts.assets_downloaded, 1)
+        document = self.database.get_wiki_document("file_1")
+        self.assertEqual(document["status"], "synced")
+        self.assertEqual(self.database.list_wiki_assets("file_1")[0]["status"], "downloaded")
+        self.assertEqual(client.file_opens, 2)
+        self.assertEqual(client.media_opens, 1)
+
+    def test_incremental_sync_does_not_retry_permanent_size_skip(self) -> None:
+        client = OversizedFileWikiClient()
+        syncer = WikiSyncer(self.database, client, self.paths)
+
+        _, first_errors = syncer.sync()
+
+        self.assertEqual(first_errors, [])
+        asset = self.database.list_wiki_assets("file_1")[0]
+        self.assertEqual(asset["status"], "skipped")
+        self.assertIn("超过 100 MB", asset["error"])
+        self.assertEqual(self.database.get_wiki_document("file_1")["status"], "metadata_only")
+
+        second_counts, second_errors = syncer.sync()
+
+        self.assertEqual(second_errors, [])
+        self.assertEqual(second_counts.documents_written, 0)
+        self.assertEqual(client.file_opens, 1)
+        self.assertEqual(client.media_opens, 1)
+
+    def test_incremental_sync_retries_total_capacity_skip_after_space_is_available(self) -> None:
+        initial = WikiSyncer(self.database, self.client, self.paths)
+        initial.sync()
+        asset = self.database.list_wiki_assets("file_1")[0]
+        self.database.update_wiki_asset(
+            int(asset["id"]),
+            status="skipped",
+            error=WIKI_ASSET_TOTAL_CAPACITY_ERROR,
+        )
+        used_bytes = self.database.wiki_asset_bytes()
+
+        blocked = WikiSyncer(
+            self.database,
+            self.client,
+            self.paths,
+            max_asset_bytes=used_bytes,
+        )
+        blocked_counts, blocked_errors = blocked.sync()
+
+        self.assertEqual(blocked_errors, [])
+        self.assertEqual(blocked_counts.documents_written, 0)
+        self.assertEqual(self.client.file_opens, 1)
+
+        available = WikiSyncer(
+            self.database,
+            self.client,
+            self.paths,
+            max_asset_bytes=used_bytes + 1024,
+        )
+        recovered_counts, recovered_errors = available.sync()
+
+        self.assertEqual(recovered_errors, [])
+        self.assertEqual(recovered_counts.assets_downloaded, 1)
+        self.assertEqual(self.client.file_opens, 2)
+        recovered = self.database.list_wiki_assets("file_1")[0]
+        self.assertEqual(recovered["status"], "downloaded")
+        self.assertIsNone(recovered["error"])
+
+    def test_incremental_sync_redownloads_missing_local_asset(self) -> None:
+        syncer = WikiSyncer(self.database, self.client, self.paths)
+        syncer.sync()
+        asset = self.database.list_wiki_assets("doc_1")[0]
+        local_path = self.paths.root / asset["local_path"]
+        local_path.unlink()
+
+        second_counts, second_errors = syncer.sync()
+
+        self.assertEqual(second_errors, [])
+        self.assertEqual(second_counts.assets_downloaded, 1)
+        self.assertEqual(self.client.media_opens, 2)
+        self.assertTrue(local_path.is_file())
+
+    def test_incremental_sync_treats_unresolvable_asset_path_as_incomplete(self) -> None:
+        syncer = WikiSyncer(self.database, self.client, self.paths)
+        syncer.sync()
+        asset = self.database.list_wiki_assets("doc_1")[0]
+        loop = self.paths.root / "synthetic-symlink-loop"
+        loop.symlink_to(loop)
+        self.database.update_wiki_asset(int(asset["id"]), local_path=str(loop))
+
+        second_counts, second_errors = syncer.sync()
+
+        self.assertEqual(second_errors, [])
+        self.assertEqual(second_counts.assets_downloaded, 1)
+        self.assertEqual(self.client.media_opens, 2)
+        recovered = self.database.list_wiki_assets("doc_1")[0]
+        self.assertNotEqual(recovered["local_path"], str(loop))
 
     def test_rendering_escapes_document_text(self) -> None:
         block = {

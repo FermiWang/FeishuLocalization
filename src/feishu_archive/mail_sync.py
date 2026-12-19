@@ -115,8 +115,7 @@ class MailSyncer:
         self.paths = paths
         self.max_mail_bytes = max_mail_bytes
         self.max_attachment_bytes = max_attachment_bytes
-        self.paths.ensure()
-        self._used_bytes = int(self.database.status().get("blob_bytes") or 0)
+        self._used_bytes = 0
         self._last_list_request_at = 0.0
         self._last_batch_request_at = 0.0
         self._last_attachment_url_request_at = 0.0
@@ -134,62 +133,93 @@ class MailSyncer:
             raise ValueError("days 必须大于 0")
         if max_pages < 1:
             raise ValueError("max_pages 必须大于 0")
-        self._verify_granted_scopes()
-        self._check_write_capacity()
-
-        profile = dict(self.provider.profile("me"))
-        mailbox_address = str(
-            profile.get("primary_email_address") or profile.get("mailbox_id") or ""
-        ).strip()
-        if not mailbox_address:
-            raise ValueError("飞书邮箱 profile 未返回主邮箱地址")
-        profile.update(
-            {
-                "provider": "feishu",
-                "provider_mailbox_id": mailbox_address,
-                "primary_email_address": mailbox_address,
-            }
-        )
-        folder_items = _deduplicate_folder_items(
-            dict(item) for item in self.provider.list_folders(mailbox_address)
-        )
-        known_folder_ids = {
-            str(item.get("id") or "").strip().casefold() for item in folder_items
-        }
-        for folder_id, name, _search_name in SYSTEM_MAIL_FOLDERS:
-            if folder_id.casefold() not in known_folder_ids:
-                folder_items.append(
-                    {
-                        "id": folder_id,
-                        "name": name,
-                        "folder_type": 1,
-                        "local_system_folder": True,
-                    }
-                )
-                known_folder_ids.add(folder_id.casefold())
-        selected_folders = _selected_folder_targets(
-            folder_items,
-            folders,
-            require_search_paths=days is not None,
-        )
-
-        mailbox_row_id = self.database.upsert_mailbox(profile)
-        self.database.replace_folders(mailbox_row_id, folder_items)
-        counts = MailSyncCounts(folders_seen=len(folder_items))
-
         now = datetime.now().astimezone().replace(microsecond=0)
         window_end_ms = int(now.timestamp() * 1000)
         start = now - timedelta(days=days) if days is not None else None
         run_id = self.database.start_sync_run(
-            mailbox_row_id,
+            None,
             trigger,
             window_start=int(start.timestamp() * 1000) if start is not None else None,
             window_end=window_end_ms,
+            stage="archive_paths",
+            coverage_scope="all_folders" if folders is None else "selected_folders",
         )
+        stage = "archive_paths"
+        counts = MailSyncCounts()
         errors: list[str] = []
         seen_ids: set[str] = set()
         page_budget = [max_pages]
         try:
+            self.paths.ensure()
+            stage = "local_state"
+            self.database.update_sync_run_stage(run_id, stage)
+            self._used_bytes = int(self.database.status().get("blob_bytes") or 0)
+
+            stage = "authorization"
+            self.database.update_sync_run_stage(run_id, stage)
+            self._verify_granted_scopes()
+
+            stage = "capacity"
+            self.database.update_sync_run_stage(run_id, stage)
+            self._check_write_capacity()
+
+            stage = "profile"
+            self.database.update_sync_run_stage(run_id, stage)
+            profile = dict(self.provider.profile("me"))
+            mailbox_address = str(
+                profile.get("primary_email_address") or profile.get("mailbox_id") or ""
+            ).strip()
+            if not mailbox_address:
+                raise ValueError("飞书邮箱 profile 未返回主邮箱地址")
+            profile.update(
+                {
+                    "provider": "feishu",
+                    "provider_mailbox_id": mailbox_address,
+                    "primary_email_address": mailbox_address,
+                }
+            )
+
+            stage = "folders"
+            self.database.update_sync_run_stage(run_id, stage)
+            folder_items = _deduplicate_folder_items(
+                dict(item) for item in self.provider.list_folders(mailbox_address)
+            )
+            known_folder_ids = {
+                str(item.get("id") or "").strip().casefold() for item in folder_items
+            }
+            for folder_id, name, _search_name in SYSTEM_MAIL_FOLDERS:
+                if folder_id.casefold() not in known_folder_ids:
+                    folder_items.append(
+                        {
+                            "id": folder_id,
+                            "name": name,
+                            "folder_type": 1,
+                            "local_system_folder": True,
+                        }
+                    )
+                    known_folder_ids.add(folder_id.casefold())
+
+            stage = "selection"
+            self.database.update_sync_run_stage(run_id, stage)
+            selected_folders = _selected_folder_targets(
+                folder_items,
+                folders,
+                require_search_paths=days is not None,
+            )
+
+            stage = "archive_metadata"
+            self.database.update_sync_run_stage(run_id, stage)
+            mailbox_row_id = self.database.upsert_mailbox(profile)
+            self.database.bind_sync_run_mailbox(
+                run_id,
+                mailbox_row_id,
+                stage=stage,
+            )
+            self.database.replace_folders(mailbox_row_id, folder_items)
+            counts.folders_seen = len(folder_items)
+
+            stage = "sync"
+            self.database.update_sync_run_stage(run_id, stage)
             if start is None:
                 for folder in selected_folders:
                     scope = f"folder:{folder.provider_folder_id}"
@@ -283,6 +313,8 @@ class MailSyncer:
                 run_id,
                 status=status,
                 error="\n".join(errors) or None,
+                stage="complete",
+                error_class="partial" if errors else None,
                 **counts.as_dict(),
             )
             return counts
@@ -290,7 +322,9 @@ class MailSyncer:
             self.database.finish_sync_run(
                 run_id,
                 status="error",
-                error=_safe_error(exc),
+                error=_audit_error(exc, stage),
+                stage=stage,
+                error_class=_error_class(exc, stage),
                 **counts.as_dict(),
             )
             raise
@@ -1315,3 +1349,62 @@ def _attachment_status(mime_type: str) -> str:
 def _safe_error(exc: BaseException) -> str:
     message = str(exc).replace("\r", " ").replace("\n", " ").strip()
     return message[:500] or exc.__class__.__name__
+
+
+def _error_class(exc: BaseException, stage: str) -> str:
+    if isinstance(exc, MailAuthorizationError):
+        return "oauth_scope"
+    if isinstance(exc, MailCapacityError):
+        return "capacity"
+    if isinstance(exc, FeishuAPIError):
+        if stage == "authorization" and exc.code == 20037:
+            return "oauth_invalid_grant"
+        if exc.code is not None:
+            return f"feishu_code_{int(exc.code)}"
+        if exc.status is not None:
+            return f"feishu_http_{int(exc.status)}"
+        return "feishu_api"
+    if isinstance(exc, MailSyncPartialError):
+        return "sync_limit"
+    if isinstance(exc, ValueError):
+        return "validation"
+    if isinstance(exc, OSError):
+        return "local_io"
+    return "unexpected"
+
+
+def _audit_error(exc: BaseException, stage: str) -> str:
+    """Render bounded operational evidence without provider data or credentials."""
+
+    if isinstance(exc, MailAuthorizationError):
+        return "邮箱 OAuth 授权范围校验失败；请由用户核对并重新授权"
+    if isinstance(exc, MailCapacityError):
+        return "本地磁盘容量门禁阻止邮件写入"
+    if isinstance(exc, FeishuAPIError):
+        details: list[str] = []
+        if exc.status is not None:
+            details.append(f"HTTP {int(exc.status)}")
+        if exc.code is not None:
+            details.append(f"Feishu code {int(exc.code)}")
+        suffix = f"（{', '.join(details)}）" if details else ""
+        if stage == "authorization" and exc.code == 20037:
+            return (
+                "邮箱 OAuth 授权已失效"
+                f"{suffix}；请由用户重新执行 mail-auth"
+            )
+        return f"飞书邮箱 API 请求失败{suffix}"
+    if isinstance(exc, MailSyncPartialError):
+        return _safe_error(exc)
+    if isinstance(exc, ValueError):
+        labels = {
+            "profile": "邮箱 profile 响应校验失败",
+            "folders": "邮箱文件夹响应校验失败",
+            "selection": "邮箱文件夹选择或结构校验失败",
+            "archive_metadata": "本地邮箱元数据写入校验失败",
+        }
+        return labels.get(stage, "邮件同步参数或响应校验失败")
+    if isinstance(exc, OSError):
+        errno_value = getattr(exc, "errno", None)
+        suffix = f" (errno={int(errno_value)})" if errno_value is not None else ""
+        return f"本地邮件归档访问失败{suffix}"
+    return f"邮件同步在 {stage} 阶段异常结束（{type(exc).__name__}）"

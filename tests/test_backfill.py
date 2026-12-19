@@ -20,9 +20,57 @@ from feishu_archive.backfill import (
     scheduled_backfill_step_budget_seconds,
     within_backfill_window,
 )
+from feishu_archive.config import DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION
 
 
 class BackfillStateTests(unittest.TestCase):
+    def test_provider_and_structured_output_changes_restart_campaign(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "insights" / "backfill-state.json"
+            common = {
+                "oldest_date": "2026-08-09",
+                "newest_date": "2026-08-10",
+                "timezone": "Asia/Shanghai",
+                "model": "same-logical-model",
+                "prompt_version": "v4",
+                "analysis_config": {
+                    "analysis_mode": "historical_backfill",
+                    "activate": False,
+                    "include_carryover": False,
+                },
+                "archive_bounds": {"earliest_date": "2026-08-09"},
+            }
+            first = ensure_backfill_state(
+                path,
+                **common,
+                provider="vmlx179",
+                structured_output_version="prompt-json-v1",
+                now_ms=1,
+            )
+            provider_changed = ensure_backfill_state(
+                path,
+                **common,
+                provider="qwen214",
+                structured_output_version="prompt-json-v1",
+                now_ms=2,
+            )
+            self.assertNotEqual(provider_changed["campaign_id"], first["campaign_id"])
+            format_changed = ensure_backfill_state(
+                path,
+                **common,
+                provider="qwen214",
+                structured_output_version=DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+                now_ms=3,
+            )
+            self.assertNotEqual(
+                format_changed["campaign_id"], provider_changed["campaign_id"]
+            )
+            self.assertEqual(
+                format_changed["structured_output_version"],
+                DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+            )
+            self.assertEqual(format_changed["previous_campaigns"][-1]["provider"], "qwen214")
+
     def test_forward_cursor_advances_only_after_success(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "insights" / "backfill-state.json"

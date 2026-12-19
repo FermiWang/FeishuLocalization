@@ -14,7 +14,12 @@ from feishu_archive.automation import (
     run_sync_cycle,
     run_wiki_sync_cycle,
 )
-from feishu_archive.config import ArchivePaths
+from feishu_archive.config import (
+    ArchivePaths,
+    DEFAULT_QWEN214_DAILY_LOCAL_PORT,
+    DEFAULT_QWEN214_MODEL,
+    INSIGHTS_PROVIDER_QWEN214,
+)
 from feishu_archive.database import ArchiveDatabase
 from feishu_archive.mail_database import MailDatabase
 from feishu_archive.mail_sync import MailSyncCounts
@@ -82,6 +87,10 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(command, [
                 str(entrypoint), "--archive-dir", str(paths.root),
                 "insights-run", "--date", "2026-08-16",
+                "--provider", INSIGHTS_PROVIDER_QWEN214,
+                "--model", DEFAULT_QWEN214_MODEL,
+                "--local-port", str(DEFAULT_QWEN214_DAILY_LOCAL_PORT),
+                "--no-activate",
             ])
             self.assertEqual(controller.status()["status"], "success")
 

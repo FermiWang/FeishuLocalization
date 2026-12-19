@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import time
@@ -12,7 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from feishu_archive.cli import (
+    _InsightsProviderSession,
     _LoadAwareBackfillClient,
+    _apply_insights_provider_args,
     _warm_cold_start_vmlx,
     _run_insights_backfill_loop,
     _run_insights_backfill_step,
@@ -28,14 +31,23 @@ from feishu_archive.cli import (
 )
 from feishu_archive.config import (
     ArchivePaths,
+    DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS,
     DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS,
-    DEFAULT_INSIGHTS_BACKFILL_LOCAL_PORT,
+    DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS,
     DEFAULT_INSIGHTS_BACKFILL_LOOP_ERROR_SECONDS,
     DEFAULT_INSIGHTS_BACKFILL_LOOP_MAX_CONSECUTIVE_ERRORS,
     DEFAULT_INSIGHTS_BACKFILL_LOOP_MONITOR_SECONDS,
     DEFAULT_INSIGHTS_BACKFILL_LOOP_POLL_SECONDS,
     DEFAULT_INSIGHTS_BACKFILL_LOOP_YIELD_SECONDS,
     DEFAULT_INSIGHTS_TIMEZONE,
+    DEFAULT_QWEN214_BACKFILL_LOCAL_PORT,
+    DEFAULT_QWEN214_DAILY_LOCAL_PORT,
+    DEFAULT_QWEN214_MODEL,
+    DEFAULT_QWEN214_REMOTE_PORT,
+    DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+    DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION,
+    INSIGHTS_PROVIDER_QWEN214,
+    INSIGHTS_PROVIDER_VMLX179,
     DEFAULT_MAX_MAIL_ATTACHMENT_BYTES,
     DEFAULT_MAX_MAIL_BYTES,
     DEFAULT_SCOPES,
@@ -49,12 +61,23 @@ from feishu_archive.insights import (
     PROJECTION_VERSION,
     PROMPT_VERSION,
     InsightsRunOptions,
+    deterministic_report,
     insights_run_identity,
 )
 from feishu_archive.insights_database import InsightsDatabase
 from feishu_archive.insights_sources import calendar_day_window, extract_daily_sources
 from feishu_archive.keychain import MemoryTokenStore
 from feishu_archive.mail_database import MailDatabase
+
+
+def _empty_evidence_sources(database, mail_database, report_date, tz, meeting_database=None):
+    """Real extraction with evidence stripped, driving the no-model path."""
+    source = extract_daily_sources(
+        database, mail_database, report_date, tz, meeting_database
+    )
+    source = dict(source)
+    source["evidence"] = []
+    return source
 
 
 class AppConfigTests(unittest.TestCase):
@@ -241,6 +264,100 @@ class AppConfigTests(unittest.TestCase):
         self.assertEqual(result, {"ok": True})
         self.assertEqual(client.chat_calls, 2)
 
+    def test_qwen_provider_forces_full_idle_gate_before_every_submission(self) -> None:
+        class Client:
+            def chat_json(self, messages, *, max_tokens, temperature):
+                return {"ok": True}
+
+        class Gate:
+            def __init__(self) -> None:
+                self.minimum_idle_seconds = []
+                self.resets = 0
+
+            def probe(self, client, *, minimum_idle_seconds):
+                self.minimum_idle_seconds.append(minimum_idle_seconds)
+                return {"ready": True, "state": "idle", "reason": "qwen214_idle"}
+
+            def reset_for_submission(self):
+                self.resets += 1
+
+        session = _InsightsProviderSession(
+            SimpleNamespace(
+                provider=INSIGHTS_PROVIDER_QWEN214,
+                model=DEFAULT_QWEN214_MODEL,
+            ),
+            ArchivePaths(Path("/synthetic/not-used")),
+        )
+        session.client = Client()
+        session.models = [{"id": DEFAULT_QWEN214_MODEL}]
+        session.qwen_gate = Gate()
+        self.assertTrue(session.initial_load(0)["ready"])
+        client = session.gated_client(minimum_idle_seconds=10)
+        self.assertEqual(
+            client.chat_json([], max_tokens=1, temperature=0),
+            {"ok": True},
+        )
+        self.assertEqual(session.qwen_gate.minimum_idle_seconds, [60, 60])
+        self.assertEqual(session.qwen_gate.resets, 1)
+
+    def test_qwen_token_retry_rechecks_gate_and_resets_each_submission(self) -> None:
+        from feishu_archive.insights import (
+            _OUTPUT_TOKEN_RETRY_BUDGET,
+            _chat_json_with_token_retry,
+        )
+        from feishu_archive.vmlx import VMLXRetryableResponseError
+
+        class Client:
+            def __init__(self) -> None:
+                self.max_tokens: list[int] = []
+
+            def chat_json(self, messages, *, max_tokens, temperature):
+                self.max_tokens.append(max_tokens)
+                if len(self.max_tokens) == 1:
+                    raise VMLXRetryableResponseError(
+                        "Qwen214 completion reached the token limit"
+                    )
+                return {"ok": True}
+
+        class Gate:
+            def __init__(self) -> None:
+                self.minimum_idle_seconds: list[int] = []
+                self.resets = 0
+
+            def probe(self, client, *, minimum_idle_seconds):
+                self.minimum_idle_seconds.append(minimum_idle_seconds)
+                return {"ready": True, "state": "idle", "reason": "qwen214_idle"}
+
+            def reset_for_submission(self):
+                self.resets += 1
+
+        session = _InsightsProviderSession(
+            SimpleNamespace(
+                provider=INSIGHTS_PROVIDER_QWEN214,
+                model=DEFAULT_QWEN214_MODEL,
+            ),
+            ArchivePaths(Path("/synthetic/not-used")),
+        )
+        session.client = Client()
+        session.models = [{"id": DEFAULT_QWEN214_MODEL}]
+        session.qwen_gate = Gate()
+        gated = session.gated_client(minimum_idle_seconds=10)
+
+        result = _chat_json_with_token_retry(
+            gated,
+            [{"role": "user", "content": "synthetic"}],
+            max_tokens=4096,
+            temperature=0,
+        )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(
+            session.client.max_tokens,
+            [4096, _OUTPUT_TOKEN_RETRY_BUDGET],
+        )
+        self.assertEqual(session.qwen_gate.minimum_idle_seconds, [60, 60])
+        self.assertEqual(session.qwen_gate.resets, 2)
+
     def test_backfill_load_gate_refuses_calls_past_window_budget(self) -> None:
         client = MagicMock()
         gate = _LoadAwareBackfillClient(
@@ -265,19 +382,23 @@ class AppConfigTests(unittest.TestCase):
             mail.initialize()
             insights = InsightsDatabase(paths.insights_database)
             insights.initialize()
+            sync_at = int(time.time() * 1000)
             with archive.connection() as con:
                 con.execute(
                     "INSERT INTO sync_jobs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "VALUES ('test', ?, ?, 'success')",
+                    (sync_at - 1, sync_at),
                 )
                 con.execute(
                     "INSERT INTO wiki_sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "VALUES ('test', ?, ?, 'success')",
+                    (sync_at - 1, sync_at),
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', ?, ?, 'success', 'all_folders')",
+                    (sync_at - 1, sync_at),
                 )
             archive.upsert_conversation({"chat_id": "oc-backfill", "name": "回填群"})
             window = calendar_day_window("2026-08-12", "Europe/Amsterdam")
@@ -312,7 +433,14 @@ class AppConfigTests(unittest.TestCase):
                 prompt_version=PROMPT_VERSION,
                 source_snapshot_hash=identity["source_snapshot_hash"],
                 config={
+                    "provider": historical_options.provider,
+                    "model": historical_options.model,
+                    "structured_output_version": (
+                        historical_options.structured_output_version
+                    ),
                     "analysis_mode": "daily_current",
+                    "activate": True,
+                    "include_carryover": True,
                     "max_chunk_chars": historical_options.max_chunk_chars,
                     "max_output_tokens": historical_options.max_output_tokens,
                     "projection_version": PROJECTION_VERSION,
@@ -361,17 +489,8 @@ class AppConfigTests(unittest.TestCase):
                 report=daily_report,
                 stats={"evidence": 1},
             )
-            args = SimpleNamespace(
-                timezone="Europe/Amsterdam",
-                model=historical_options.model,
-                start_hour=6,
-                end_hour=22,
-                minimum_idle_seconds=300,
-                scheduled=False,
-                host="192.168.100.179",
-                user="apple",
-                local_port=11435,
-                remote_port=11435,
+            args = build_parser().parse_args(
+                ["insights-backfill-step", "--timezone", "Europe/Amsterdam"]
             )
 
             with patch("feishu_archive.cli._yesterday", return_value="2026-08-12"):
@@ -404,10 +523,372 @@ class AppConfigTests(unittest.TestCase):
             self.assertEqual(state["last_projection_reset"]["include_current"], 1)
             self.assertEqual(insights.list_tasks(limit=None), [])
 
+    def _degraded_backfill_fixture(self, temp: str):
+        paths = ArchivePaths(Path(temp))
+        paths.ensure()
+        archive = ArchiveDatabase(paths.database)
+        archive.initialize()
+        mail = MailDatabase(paths.mail_database)
+        mail.initialize()
+        insights = InsightsDatabase(paths.insights_database)
+        insights.initialize()
+        sync_at = int(time.time() * 1000)
+        with archive.connection() as con:
+            con.execute(
+                "INSERT INTO sync_jobs(trigger, started_at, finished_at, status) "
+                "VALUES ('test', ?, ?, 'success')",
+                (sync_at - 1, sync_at),
+            )
+            con.execute(
+                "INSERT INTO wiki_sync_runs(trigger, started_at, finished_at, status) "
+                "VALUES ('test', ?, ?, 'success')",
+                (sync_at - 1, sync_at),
+            )
+        with mail.connection() as con:
+            con.execute(
+                "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                "VALUES ('test', ?, ?, 'success', 'all_folders')",
+                (sync_at - 1, sync_at),
+            )
+        archive.upsert_conversation({"chat_id": "oc-degraded", "name": "降级群"})
+        window = calendar_day_window("2026-08-12", "Europe/Amsterdam")
+        occurred_at = int(window["start_ms"]) + 1000
+        with archive.connection() as con:
+            con.execute(
+                """
+                INSERT INTO messages(
+                    message_id, chat_id, message_type, sender_id,
+                    created_at, body_text, raw_json, archived_at
+                ) VALUES ('om-degraded', 'oc-degraded', 'text', 'other', ?,
+                          '请跟进降级测试', '{}', ?)
+                """,
+                (occurred_at, occurred_at),
+            )
+        args = SimpleNamespace(
+            timezone="Europe/Amsterdam",
+            model="model",
+            start_hour=6,
+            end_hour=22,
+            minimum_idle_seconds=300,
+            scheduled=False,
+            host="192.168.100.179",
+            user="apple",
+            local_port=11435,
+            remote_port=11435,
+        )
+        return paths, archive, mail, insights, args
+
+    def _seed_reduce_degraded_partial(
+        self, insights: InsightsDatabase, report_date: str, model: str, index: int
+    ) -> None:
+        run = insights.start_run(
+            trigger="historical_backfill",
+            report_date=report_date,
+            timezone="Europe/Amsterdam",
+            model_id=model,
+            prompt_version=PROMPT_VERSION,
+            source_snapshot_hash="degraded-snapshot",
+            run_key=f"seeded-partial:{report_date}:{index}",
+            config={
+                "provider": INSIGHTS_PROVIDER_VMLX179,
+                "model": model,
+                "structured_output_version": DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION,
+                "analysis_mode": "historical_backfill",
+                "activate": False,
+                "include_carryover": False,
+            },
+        )
+        insights.finish_run(
+            run["id"],
+            status="partial",
+            report={
+                "report_date": report_date,
+                "model_status": "partial",
+                "degraded_reason": "综合归纳失败；保留确定性统计",
+                "reduce_failure": {
+                    "attempts": ["reduce_invalid_json"],
+                    "retry_attempted": True,
+                },
+            },
+            error="reduce_invalid_json",
+        )
+
+    def _fake_reduce_degraded_run(self, source: dict, options, insights_db):
+        run = insights_db.start_run(
+            trigger=options.trigger,
+            report_date=options.report_date,
+            timezone=options.timezone,
+            window_start=int(source["window"]["start_ms"]),
+            window_end=int(source["window"]["end_ms"]),
+            snapshot_at=1,
+            model_id=options.model,
+            prompt_version=PROMPT_VERSION,
+            source_snapshot_hash="degraded-snapshot",
+            run_key=f"degraded:{options.report_date}:{time.time_ns()}",
+            config={
+                "provider": options.provider,
+                "model": options.model,
+                "structured_output_version": options.structured_output_version,
+                "analysis_mode": options.analysis_mode,
+                "activate": options.activate,
+                "include_carryover": options.include_carryover,
+            },
+        )
+        report = deterministic_report(source, model_status="partial")
+        report.update(
+            {
+                "report_date": options.report_date,
+                "timezone": options.timezone,
+                "model": options.model,
+                "prompt_version": PROMPT_VERSION,
+                "analysis_mode": options.analysis_mode,
+                "published": False,
+                "coverage": source.get("coverage") or {},
+                "degraded_reason": "综合归纳失败；保留确定性统计",
+                "reduce_failure": {
+                    "attempts": ["reduce_invalid_json"],
+                    "retry_attempted": True,
+                },
+            }
+        )
+        insights_db.finish_run(
+            run["id"],
+            status="partial",
+            report=report,
+            stats={"reduce_failure": report["reduce_failure"]},
+            error="reduce_invalid_json",
+        )
+        return report
+
+    def test_backfill_step_accepts_degraded_report_after_repeated_partials(self) -> None:
+        threshold = DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS
+        with tempfile.TemporaryDirectory() as temp:
+            paths, archive, mail, insights, args = self._degraded_backfill_fixture(temp)
+            for index in range(threshold - 1):
+                self._seed_reduce_degraded_partial(
+                    insights, "2026-08-12", args.model, index
+                )
+
+            def fake_run(db, mail_db, insights_db, paths_arg, options, **kwargs):
+                return self._fake_reduce_degraded_run(
+                    kwargs["source"], options, insights_db
+                )
+
+            with (
+                patch("feishu_archive.cli._yesterday", return_value="2026-08-12"),
+                patch(
+                    "feishu_archive.cli.extract_daily_sources",
+                    side_effect=_empty_evidence_sources,
+                ),
+                patch("feishu_archive.cli.run_daily_insights", side_effect=fake_run),
+            ):
+                _run_insights_backfill_step(args, paths, archive, mail)
+
+            state = load_backfill_state(paths.insights_backfill_state)
+            self.assertEqual(state["last_outcome"], "degraded")
+            self.assertEqual(
+                state["last_reason"],
+                f"accepted_degraded_after_{threshold}_partials",
+            )
+            self.assertEqual(state["last_report_date"], "2026-08-12")
+            self.assertEqual(state["processed_days"], 1)
+            self.assertEqual(state["degraded_days"], ["2026-08-12"])
+            self.assertEqual(state["degraded_accepted_days"], 1)
+            self.assertIsNotNone(state["last_run_id"])
+            # The only date is processed, so the campaign moves to auditing.
+            self.assertIsNone(state["next_date"])
+            self.assertEqual(state["status"], "auditing")
+            exported = (
+                paths.insights_exports / "history" / "2026-08-12.json"
+            )
+            self.assertTrue(exported.exists())
+
+    def test_backfill_step_rejects_degraded_report_below_partial_threshold(self) -> None:
+        threshold = DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS
+        with tempfile.TemporaryDirectory() as temp:
+            paths, archive, mail, insights, args = self._degraded_backfill_fixture(temp)
+            for index in range(threshold - 2):
+                self._seed_reduce_degraded_partial(
+                    insights, "2026-08-12", args.model, index
+                )
+
+            def fake_run(db, mail_db, insights_db, paths_arg, options, **kwargs):
+                return self._fake_reduce_degraded_run(
+                    kwargs["source"], options, insights_db
+                )
+
+            with (
+                patch("feishu_archive.cli._yesterday", return_value="2026-08-12"),
+                patch(
+                    "feishu_archive.cli.extract_daily_sources",
+                    side_effect=_empty_evidence_sources,
+                ),
+                patch("feishu_archive.cli.run_daily_insights", side_effect=fake_run),
+            ):
+                _run_insights_backfill_step(args, paths, archive, mail)
+
+            state = load_backfill_state(paths.insights_backfill_state)
+            self.assertEqual(state["last_outcome"], "error")
+            self.assertEqual(state["last_reason"], "analysis_not_publishable:partial")
+            self.assertEqual(state["next_date"], "2026-08-12")
+            self.assertEqual(state["processed_days"], 0)
+            self.assertEqual(state.get("degraded_days"), [])
+            self.assertEqual(state["error_attempts"], 1)
+
+    def test_backfill_step_accepts_degraded_report_when_step_budget_exhausted(self) -> None:
+        threshold = DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS
+
+        class FakeTunnel:
+            def __init__(self, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return "http://127.0.0.1:1"
+
+            def __exit__(self, *exc) -> bool:
+                return False
+
+        class FakeEngine:
+            def models(self):
+                return [{"id": "model"}]
+
+            def health(self):
+                return {
+                    "status": "healthy",
+                    "model_loaded": True,
+                    "model_name": "model",
+                    "last_request_time": time.time() - 10000,
+                    "scheduler": {"num_running": 0, "num_waiting": 0},
+                }
+
+        with tempfile.TemporaryDirectory() as temp:
+            paths, archive, mail, insights, args = self._degraded_backfill_fixture(temp)
+            args.scheduled = True
+            args.start_hour = 0
+            args.end_hour = 24
+            args.identity_file = None
+            for index in range(threshold - 2):
+                self._seed_reduce_degraded_partial(
+                    insights, "2026-08-12", args.model, index
+                )
+
+            def fake_run(db, mail_db, insights_db, paths_arg, options, **kwargs):
+                # The reduce dies on the step deadline: the run still commits
+                # a partial fallback report, then the step notices the closed
+                # budget.
+                kwargs["client"].step_budget_exhausted = True
+                return self._fake_reduce_degraded_run(
+                    kwargs["source"], options, insights_db
+                )
+
+            patches = (
+                patch("feishu_archive.cli._yesterday", return_value="2026-08-12"),
+                patch("feishu_archive.cli.within_backfill_window", return_value=True),
+                patch(
+                    "feishu_archive.cli.scheduled_backfill_step_budget_seconds",
+                    return_value=1800.0,
+                ),
+                patch("feishu_archive.vmlx.Tunnel", FakeTunnel),
+                patch("feishu_archive.vmlx.VMLXClient", lambda *a, **k: FakeEngine()),
+                patch("feishu_archive.cli.run_daily_insights", side_effect=fake_run),
+                patch("time.sleep"),
+            )
+            with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                    patches[5], patches[6]:
+                # Below the threshold the exhausted budget still defers.
+                _run_insights_backfill_step(args, paths, archive, mail)
+                state = load_backfill_state(paths.insights_backfill_state)
+                self.assertEqual(state["last_outcome"], "deferred")
+                self.assertEqual(
+                    state["last_reason"], "scheduled_step_budget_exhausted"
+                )
+                self.assertEqual(state["next_date"], "2026-08-12")
+                self.assertEqual(state["processed_days"], 0)
+
+                # The next partial reaches the threshold: the complete
+                # deterministic fallback report is accepted despite the closed
+                # budget, and the date finally advances.
+                _run_insights_backfill_step(args, paths, archive, mail)
+                state = load_backfill_state(paths.insights_backfill_state)
+                self.assertEqual(state["last_outcome"], "degraded")
+                self.assertEqual(
+                    state["last_reason"],
+                    f"accepted_degraded_after_{threshold}_partials",
+                )
+                self.assertEqual(state["processed_days"], 1)
+                self.assertEqual(state["degraded_days"], ["2026-08-12"])
+                self.assertIsNone(state["next_date"])
+
+    def test_consecutive_reduce_degraded_partials_stops_at_other_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = ArchivePaths(Path(temp))
+            paths.ensure()
+            insights = InsightsDatabase(paths.insights_database)
+            insights.initialize()
+            for index in range(3):
+                self._seed_reduce_degraded_partial(
+                    insights, "2026-08-12", "model", index
+                )
+            # A partial without reduce_failure metadata breaks the streak.
+            run = insights.start_run(
+                trigger="historical_backfill",
+                report_date="2026-08-12",
+                timezone="Europe/Amsterdam",
+                model_id="model",
+                prompt_version=PROMPT_VERSION,
+                source_snapshot_hash="degraded-snapshot",
+                run_key="seeded-partial:no-reduce-failure",
+                config={"analysis_mode": "historical_backfill"},
+            )
+            insights.finish_run(
+                run["id"],
+                status="partial",
+                report={"report_date": "2026-08-12", "model_status": "partial"},
+                error="coverage_incomplete",
+            )
+            for index in range(2):
+                self._seed_reduce_degraded_partial(
+                    insights, "2026-08-12", "model", 10 + index
+                )
+            # A different model's runs are invisible to the streak.
+            self._seed_reduce_degraded_partial(
+                insights, "2026-08-12", "other-model", 99
+            )
+            # A stale in-flight row left by a killed process neither extends
+            # nor breaks the streak.
+            insights.start_run(
+                trigger="historical_backfill",
+                report_date="2026-08-12",
+                timezone="Europe/Amsterdam",
+                model_id="model",
+                prompt_version=PROMPT_VERSION,
+                source_snapshot_hash="degraded-snapshot",
+                run_key="seeded-stale-running",
+                config={"analysis_mode": "historical_backfill"},
+            )
+
+            result = insights.consecutive_reduce_degraded_partials(
+                report_date="2026-08-12",
+                timezone="Europe/Amsterdam",
+                model_id="model",
+                prompt_version=PROMPT_VERSION,
+            )
+            self.assertEqual(result["streak"], 2)
+            self.assertIsNotNone(result["latest_run_id"])
+            empty = insights.consecutive_reduce_degraded_partials(
+                report_date="2026-08-12",
+                timezone="Europe/Amsterdam",
+                model_id="unknown-model",
+                prompt_version=PROMPT_VERSION,
+            )
+            self.assertEqual(empty, {"streak": 0, "latest_run_id": None})
+
     def test_backfill_parser_exposes_loop_mode_and_dedicated_tunnel_port(self) -> None:
         args = build_parser().parse_args(["insights-backfill-step"])
         self.assertFalse(args.loop)
-        self.assertEqual(args.local_port, DEFAULT_INSIGHTS_BACKFILL_LOCAL_PORT)
+        self.assertIsNone(args.local_port)
+        _apply_insights_provider_args(args, lane="backfill")
+        self.assertEqual(args.local_port, DEFAULT_QWEN214_BACKFILL_LOCAL_PORT)
         args = build_parser().parse_args(["insights-backfill-step", "--loop"])
         self.assertTrue(args.loop)
 
@@ -492,6 +973,30 @@ class AppConfigTests(unittest.TestCase):
             ],
         )
 
+    def test_qwen_backfill_continuation_never_uses_legacy_ten_second_idle(self) -> None:
+        outcomes = [
+            {"outcome": "success", "reason": None, "last_outcome": "success"},
+            {"outcome": "complete", "reason": None, "last_outcome": None},
+        ]
+        calls: list[int | None] = []
+
+        def fake_step(args, paths, database, mail_database, *, min_idle_seconds=None):
+            calls.append(min_idle_seconds)
+            if not outcomes:
+                raise SystemExit(0)
+            return outcomes.pop(0)
+
+        args = SimpleNamespace(
+            scheduled=False,
+            provider=INSIGHTS_PROVIDER_QWEN214,
+        )
+        with patch(
+            "feishu_archive.cli._run_insights_backfill_step", side_effect=fake_step
+        ), patch("time.sleep"):
+            with self.assertRaises(SystemExit):
+                _run_insights_backfill_loop(args, None, None, None)
+        self.assertEqual(calls, [None, None, None])
+
     def test_backfill_loop_aborts_after_consecutive_errors(self) -> None:
         calls = 0
         sleeps: list[float] = []
@@ -565,6 +1070,41 @@ class AppConfigTests(unittest.TestCase):
             self.assertIsNone(kwargs["mail_sync_controller"])
             self.assertIn("FileExistsError", kwargs["mail_unavailable_reason"])
             self.assertIn("聊天与知识库阅读仍可用", error.getvalue())
+            schedule = kwargs["insights_schedule"]
+            self.assertEqual(schedule["provider"], INSIGHTS_PROVIDER_QWEN214)
+            self.assertEqual(schedule["model"], DEFAULT_QWEN214_MODEL)
+            self.assertEqual(
+                schedule["structured_output_version"],
+                DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+            )
+            self.assertEqual(
+                schedule["backfill"]["continue_minimum_idle_seconds"],
+                DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS,
+            )
+
+    def test_serve_schedule_keeps_legacy_vmlx_short_continuation_value(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "feishu_archive.cli.serve"
+        ) as serve_reader:
+            main(
+                [
+                    "--archive-dir",
+                    temp,
+                    "serve",
+                    "--insights-provider",
+                    INSIGHTS_PROVIDER_VMLX179,
+                ]
+            )
+        schedule = serve_reader.call_args.kwargs["insights_schedule"]
+        self.assertEqual(schedule["provider"], INSIGHTS_PROVIDER_VMLX179)
+        self.assertEqual(
+            schedule["structured_output_version"],
+            DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION,
+        )
+        self.assertEqual(
+            schedule["backfill"]["continue_minimum_idle_seconds"],
+            DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS,
+        )
 
     def test_serve_degrades_mail_database_initialization_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch(
@@ -605,14 +1145,25 @@ class AppConfigTests(unittest.TestCase):
         args = build_parser().parse_args(["insights-run"])
         self.assertEqual(args.timezone, "Asia/Shanghai")
         self.assertEqual(args.host, "192.168.100.179")
-        self.assertEqual(args.model, "vmlx/qwen3.8-27b-8bit")
+        self.assertEqual(args.provider, INSIGHTS_PROVIDER_QWEN214)
+        self.assertIsNone(args.model)
         self.assertIsNone(args.identity_file)
-        self.assertEqual(args.remote_port, 11435)
+        self.assertIsNone(args.remote_port)
+        self.assertFalse(args.no_activate)
         self.assertFalse(args.no_model)
         self.assertFalse(args.dry_run)
+        _apply_insights_provider_args(args, lane="daily")
+        self.assertEqual(args.model, DEFAULT_QWEN214_MODEL)
+        self.assertEqual(args.structured_output_version, DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION)
+        self.assertEqual(args.local_port, DEFAULT_QWEN214_DAILY_LOCAL_PORT)
+        self.assertEqual(args.remote_port, DEFAULT_QWEN214_REMOTE_PORT)
         backfill = build_parser().parse_args(["insights-backfill-step", "--scheduled"])
         self.assertEqual(backfill.timezone, "Asia/Shanghai")
-        self.assertEqual(backfill.remote_port, 11435)
+        _apply_insights_provider_args(backfill, lane="backfill")
+        self.assertEqual(backfill.provider, INSIGHTS_PROVIDER_QWEN214)
+        self.assertEqual(backfill.model, DEFAULT_QWEN214_MODEL)
+        self.assertEqual(backfill.remote_port, DEFAULT_QWEN214_REMOTE_PORT)
+        self.assertEqual(backfill.local_port, DEFAULT_QWEN214_BACKFILL_LOCAL_PORT)
         self.assertEqual(backfill.minimum_idle_seconds, 60)
         self.assertEqual(backfill.maximum_step_seconds, 1800)
         self.assertEqual((backfill.start_hour, backfill.end_hour), (0, 24))
@@ -625,6 +1176,123 @@ class AppConfigTests(unittest.TestCase):
             ["insights-run", "--identity-file", "/tmp/feishu-archive-key"]
         )
         self.assertEqual(custom_identity.identity_file, "/tmp/feishu-archive-key")
+
+    def test_insights_route_and_model_options_cannot_be_repeated(self) -> None:
+        for command, option, first, second in (
+            ("insights-run", "--provider", "qwen214", "vmlx179"),
+            ("insights-run", "--model", DEFAULT_QWEN214_MODEL, "other"),
+            ("insights-run", "--host", "192.168.100.179", "192.168.100.180"),
+            ("insights-run", "--user", "apple", "other"),
+            ("insights-run", "--identity-file", "/tmp/key-a", "/tmp/key-b"),
+            ("insights-backfill-step", "--local-port", "18138", "18139"),
+        ):
+            with self.subTest(command=command, option=option), self.assertRaises(SystemExit):
+                build_parser().parse_args([command, option, first, option, second])
+
+    def test_qwen_provider_rejects_model_remote_port_and_non_179_ssh_host(self) -> None:
+        wrong_model = build_parser().parse_args(
+            ["insights-run", "--model", "Qwen3.6-27B-FP8"]
+        )
+        with self.assertRaisesRegex(ValueError, "精确模型"):
+            _apply_insights_provider_args(wrong_model, lane="daily")
+
+        remote_override = build_parser().parse_args(
+            ["insights-run", "--remote-port", "11435"]
+        )
+        with self.assertRaisesRegex(ValueError, "转发目标固定"):
+            _apply_insights_provider_args(remote_override, lane="daily")
+
+        wrong_host = build_parser().parse_args(
+            ["insights-run", "--host", "192.168.100.180"]
+        )
+        with self.assertRaisesRegex(ValueError, "SSH 主机固定"):
+            _apply_insights_provider_args(wrong_host, lane="daily")
+
+        wrong_user = build_parser().parse_args(
+            ["insights-run", "--user", "other"]
+        )
+        with self.assertRaisesRegex(ValueError, "SSH 用户固定"):
+            _apply_insights_provider_args(wrong_user, lane="daily")
+
+        wrong_host = build_parser().parse_args(["insights-run"])
+        _apply_insights_provider_args(wrong_host, lane="daily")
+        wrong_host.user = "other"
+        with self.assertRaisesRegex(ValueError, "route or exact model"):
+            _InsightsProviderSession(
+                wrong_host, ArchivePaths(Path("/synthetic/not-used"))
+            ).__enter__()
+
+    def test_qwen_route_is_rejected_before_meeting_pre_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = ArchivePaths(Path(temp))
+            paths.ensure()
+            archive = ArchiveDatabase(paths.database)
+            archive.initialize()
+            error = io.StringIO()
+            with patch(
+                "feishu_archive.cli.sync_meeting_records"
+            ) as meeting_sync, contextlib.redirect_stderr(error):
+                with self.assertRaises(SystemExit) as raised:
+                    main(
+                        [
+                            "--archive-dir",
+                            temp,
+                            "insights-run",
+                            "--host",
+                            "192.168.100.180",
+                            "--dry-run",
+                            "--no-model",
+                        ]
+                    )
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("SSH 主机固定", error.getvalue())
+            meeting_sync.assert_not_called()
+
+    def test_scheduled_insights_partial_exits_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = ArchivePaths(Path(temp))
+            paths.ensure()
+            archive = ArchiveDatabase(paths.database)
+            archive.initialize()
+            output = io.StringIO()
+            captured_options = []
+
+            def fake_run(*args, **kwargs):
+                captured_options.append(args[4])
+                return {
+                    "report_date": "2026-11-14",
+                    "model_status": "partial",
+                    "published": False,
+                }
+
+            with (
+                patch(
+                    "feishu_archive.cli.run_daily_insights",
+                    side_effect=fake_run,
+                ),
+                contextlib.redirect_stdout(output),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main(
+                    [
+                        "--archive-dir",
+                        temp,
+                        "insights-run",
+                        "--date",
+                        "2026-11-14",
+                        "--scheduled",
+                        "--dry-run",
+                        "--no-model",
+                        "--no-activate",
+                    ]
+                )
+
+        self.assertEqual(raised.exception.code, 75)
+        self.assertEqual(json.loads(output.getvalue())["outcome"], "partial")
+        self.assertEqual(len(captured_options), 1)
+        self.assertFalse(captured_options[0].activate)
+        self.assertEqual(captured_options[0].provider, INSIGHTS_PROVIDER_QWEN214)
+        self.assertEqual(captured_options[0].model, DEFAULT_QWEN214_MODEL)
 
     def test_daily_default_uses_previous_shanghai_day_at_0430(self) -> None:
         class FixedDateTime(datetime):
@@ -677,6 +1345,76 @@ class AppConfigTests(unittest.TestCase):
             build_parser().parse_args(
                 ["mail-reader-url", "--permanent", "--lock"]
             )
+
+    def test_scheduled_mail_sync_expands_only_content_recovery_window(self) -> None:
+        recovery = {
+            "content": {
+                "requires_full_history": False,
+                "recommended_days": 45,
+            },
+            "attachments": {"recommended_days": 365},
+        }
+        completed = {
+            "folders_seen": 1,
+            "messages_seen": 2,
+            "messages_written": 2,
+            "attachments_downloaded": 0,
+            "status": "success",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            with (
+                patch(
+                    "feishu_archive.cli._mail_oauth_readiness",
+                    return_value=(True, "ready"),
+                ),
+                patch(
+                    "feishu_archive.cli.MailDatabase.recovery_plan",
+                    return_value=recovery,
+                ),
+                patch(
+                    "feishu_archive.cli.run_mail_sync_cycle",
+                    return_value=completed,
+                ) as run_sync,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                main(["--archive-dir", temp, "mail-scheduled-sync", "--days", "2"])
+
+        self.assertEqual(run_sync.call_args.kwargs["days"], 45)
+
+    def test_scheduled_mail_sync_uses_full_history_without_content_watermark(self) -> None:
+        recovery = {
+            "content": {
+                "requires_full_history": True,
+                "recommended_days": None,
+            },
+            "attachments": {"recommended_days": 365},
+        }
+        completed = {
+            "folders_seen": 1,
+            "messages_seen": 2,
+            "messages_written": 2,
+            "attachments_downloaded": 0,
+            "status": "success",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            with (
+                patch(
+                    "feishu_archive.cli._mail_oauth_readiness",
+                    return_value=(True, "ready"),
+                ),
+                patch(
+                    "feishu_archive.cli.MailDatabase.recovery_plan",
+                    return_value=recovery,
+                ),
+                patch(
+                    "feishu_archive.cli.run_mail_sync_cycle",
+                    return_value=completed,
+                ) as run_sync,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                main(["--archive-dir", temp, "mail-scheduled-sync", "--days", "2"])
+
+        self.assertIsNone(run_sync.call_args.kwargs["days"])
 
     def test_mail_reader_permanent_unlock_and_relock(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

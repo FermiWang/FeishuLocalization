@@ -4,14 +4,19 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from feishu_archive.config import ArchivePaths
+from feishu_archive.config import (
+    DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+    ArchivePaths,
+)
 from feishu_archive.database import ArchiveDatabase
 from feishu_archive.insights import (
     REDUCE_RETRY_USER_PROMPT,
     InsightsError,
     InsightsRunOptions,
     _compact_reduce_observations,
+    _carryover_context,
     _due_at_ms,
     _merge_carryover_tasks,
     _persist_validated_observations,
@@ -22,6 +27,7 @@ from feishu_archive.insights import (
     _validated_map_result,
     _validated_reducer_report,
     export_report,
+    insights_run_identity,
     run_daily_insights,
     validate_report,
 )
@@ -210,6 +216,138 @@ class TaskStatusClient:
 
 
 class DailyInsightsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These fixtures mark completed syncs at epoch milliseconds 1/2.
+        # Keep the runtime clock nearby so coverage and cached checkpoints
+        # describe the same fresh source snapshot on every test run.
+        clock = patch("feishu_archive.insights.time.time", return_value=1000.0)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_request_identity_isolates_provider_format_and_projection_behavior(self) -> None:
+        source = {
+            "window": {"start_ms": 1, "end_ms": 2},
+            "coverage": {"complete": True, "counts": {}, "blocking_issues": []},
+            "evidence": [],
+        }
+        base = insights_run_identity(
+            source,
+            InsightsRunOptions(
+                report_date="2026-08-12",
+                provider="qwen214",
+                model="same-logical-model",
+                structured_output_version="json-object-v1",
+                activate=True,
+                include_carryover=True,
+            ),
+        )
+        variants = (
+            InsightsRunOptions(
+                report_date="2026-08-12",
+                provider="vmlx179",
+                model="same-logical-model",
+                structured_output_version="json-object-v1",
+            ),
+            InsightsRunOptions(
+                report_date="2026-08-12",
+                provider="qwen214",
+                model="same-logical-model",
+                structured_output_version="json-schema-v2",
+            ),
+            InsightsRunOptions(
+                report_date="2026-08-12",
+                provider="qwen214",
+                model="same-logical-model",
+                structured_output_version="json-object-v1",
+                activate=False,
+            ),
+            InsightsRunOptions(
+                report_date="2026-08-12",
+                provider="qwen214",
+                model="same-logical-model",
+                structured_output_version="json-object-v1",
+                include_carryover=False,
+            ),
+        )
+        self.assertEqual(len({base["run_key"], *(insights_run_identity(source, item)["run_key"] for item in variants)}), 5)
+        self.assertEqual(base["config"]["provider"], "qwen214")
+        self.assertTrue(base["config"]["activate"])
+        self.assertTrue(base["config"]["include_carryover"])
+
+    def test_carryover_requires_matching_completed_backfill_identity(self) -> None:
+        class CarryoverDatabase:
+            def __init__(self) -> None:
+                self.list_calls = 0
+
+            def list_tasks(self, *, open_only, limit):
+                self.list_calls += 1
+                return [{"task_key": "task-1", "title": "待办", "status": "open"}]
+
+            def latest_successful_report_for_mode(self, *_args, **_kwargs):
+                return None
+
+        expected = {
+            "provider": "qwen214",
+            "model": "Qwen3.8-27B-FP8",
+            "structured_output_version": DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+        }
+        complete = {
+            "campaign_id": "campaign-qwen214",
+            "cumulative_ledger_complete": True,
+            **expected,
+        }
+
+        database = CarryoverDatabase()
+        with patch(
+            "feishu_archive.insights.load_backfill_state",
+            return_value=complete,
+        ):
+            tasks, ready, snapshot_hash = _carryover_context(
+                database,
+                Path("/unused/backfill-state.json"),
+                include=True,
+                report_date="2026-11-14",
+                analysis_mode="daily_current",
+                timezone="Asia/Shanghai",
+                **expected,
+            )
+        self.assertTrue(ready)
+        self.assertEqual(tasks[0]["task_key"], "task-1")
+        self.assertIsInstance(snapshot_hash, str)
+        self.assertEqual(database.list_calls, 1)
+
+        mismatches = {
+            "provider": "vmlx179",
+            "model": "legacy-model",
+            "structured_output_version": "prompt-json-v1",
+        }
+        for field, incompatible in mismatches.items():
+            for value in (incompatible, None):
+                with self.subTest(field=field, value=value):
+                    state = dict(complete)
+                    if value is None:
+                        state.pop(field)
+                    else:
+                        state[field] = value
+                    database = CarryoverDatabase()
+                    with patch(
+                        "feishu_archive.insights.load_backfill_state",
+                        return_value=state,
+                    ):
+                        tasks, ready, snapshot_hash = _carryover_context(
+                            database,
+                            Path("/unused/backfill-state.json"),
+                            include=True,
+                            report_date="2026-11-14",
+                            analysis_mode="daily_current",
+                            timezone="Asia/Shanghai",
+                            **expected,
+                        )
+                    self.assertFalse(ready)
+                    self.assertEqual(tasks, [])
+                    self.assertIsInstance(snapshot_hash, str)
+                    self.assertEqual(database.list_calls, 0)
+
     def test_cross_scope_observation_updates_each_container_independently(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             database = InsightsDatabase(Path(temp) / "insights.sqlite3")
@@ -941,8 +1079,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             archive.upsert_conversation({"chat_id": "oc", "name": "项目群"})
             with archive.connection() as con:
@@ -1037,8 +1175,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
 
             report = run_daily_insights(
@@ -1087,8 +1225,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
 
             report = run_daily_insights(
@@ -1162,8 +1300,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
 
             client = FlakyReducerClient()
@@ -1358,7 +1496,7 @@ class DailyInsightsTests(unittest.TestCase):
             _OUTPUT_TOKEN_RETRY_BUDGET,
             _chat_json_with_token_retry,
         )
-        from feishu_archive.vmlx import VMLXError
+        from feishu_archive.vmlx import VMLXError, VMLXRetryableResponseError
 
         class TruncatedOnceClient:
             def __init__(self) -> None:
@@ -1367,7 +1505,9 @@ class DailyInsightsTests(unittest.TestCase):
             def chat_json(self, messages, *, max_tokens, temperature):
                 self.calls.append(max_tokens)
                 if len(self.calls) == 1:
-                    raise VMLXError("vMLX response does not contain valid JSON")
+                    raise VMLXRetryableResponseError(
+                        "Qwen214 completion JSON reached the token limit"
+                    )
                 return {"facts": []}
 
         client = TruncatedOnceClient()
@@ -1376,6 +1516,29 @@ class DailyInsightsTests(unittest.TestCase):
         )
         self.assertEqual(result, {"facts": []})
         self.assertEqual(client.calls, [4096, _OUTPUT_TOKEN_RETRY_BUDGET])
+
+        class AlwaysTruncatedClient:
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+
+            def chat_json(self, messages, *, max_tokens, temperature):
+                self.calls.append(max_tokens)
+                raise VMLXRetryableResponseError(
+                    "Qwen214 completion JSON reached the token limit"
+                )
+
+        always_truncated = AlwaysTruncatedClient()
+        with self.assertRaises(VMLXRetryableResponseError):
+            _chat_json_with_token_retry(
+                always_truncated,
+                [{"role": "user", "content": "x"}],
+                max_tokens=4096,
+                temperature=0.1,
+            )
+        self.assertEqual(
+            always_truncated.calls,
+            [4096, _OUTPUT_TOKEN_RETRY_BUDGET],
+        )
 
         class TimeoutClient:
             def chat_json(self, messages, *, max_tokens, temperature):
@@ -1442,8 +1605,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             archive.upsert_conversation({"chat_id": "oc", "name": "项目群"})
             with archive.connection() as con:
@@ -1526,8 +1689,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             for chat_id in ("oc-1", "oc-2"):
                 archive.upsert_conversation({"chat_id": chat_id, "name": chat_id})
@@ -1636,8 +1799,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             for chat_id in ("oc-1", "oc-2"):
                 archive.upsert_conversation({"chat_id": chat_id, "name": chat_id})
@@ -1732,8 +1895,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             archive.upsert_conversation({"chat_id": "oc", "name": "通知群"})
             with archive.connection() as con:
@@ -1808,8 +1971,8 @@ class DailyInsightsTests(unittest.TestCase):
                 )
             with mail.connection() as con:
                 con.execute(
-                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status) "
-                    "VALUES ('test', 1, 2, 'success')"
+                    "INSERT INTO sync_runs(trigger, started_at, finished_at, status, coverage_scope) "
+                    "VALUES ('test', 1, 2, 'success', 'all_folders')"
                 )
             archive.upsert_conversation({"chat_id": "oc-status", "name": "状态群"})
             with archive.connection() as con:

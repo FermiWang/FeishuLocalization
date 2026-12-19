@@ -492,8 +492,25 @@ class FeishuClient:
         raw = exc.read()
         try:
             payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("HTTP error response is not an object")
             code = int(payload.get("code") or 0)
             message = payload.get("msg") or payload.get("message") or str(exc.reason)
+            # OAuth v2 uses error/error_description rather than msg. Never
+            # echo its description (which may contain submitted credentials).
+            oauth_messages = {
+                "invalid_grant": "用户授权已失效，请重新完成 OAuth 授权",
+                "invalid_client": "应用认证失败，请检查应用配置",
+                "invalid_request": "OAuth 请求无效",
+                "access_denied": "OAuth 授权被拒绝",
+                "unauthorized_client": "应用未获准使用此授权方式",
+                "unsupported_grant_type": "OAuth 授权方式不受支持",
+            }
+            oauth_error = payload.get("error")
+            if isinstance(oauth_error, str) and oauth_error in oauth_messages:
+                message = f"{oauth_error}：{oauth_messages[oauth_error]}"
+            if code:
+                message = f"{message} (code={code})"
         except (ValueError, UnicodeDecodeError):
             code = None
             message = str(exc.reason)

@@ -18,6 +18,7 @@ from typing import Any
 DEFAULT_VMLX_MODEL = "vmlx/qwen3.8-27b-8bit"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_ALLOWED_TUNNEL_REMOTE_HOSTS = {"127.0.0.1", "192.168.100.214"}
 
 
 class VMLXError(RuntimeError):
@@ -31,6 +32,10 @@ class VMLXResponseError(VMLXError):
     a response-level problem does not mean the engine is unhealthy, so
     callers such as the backfill load gate must not latch closed on it.
     """
+
+
+class VMLXRetryableResponseError(VMLXResponseError):
+    """The response can be retried once with a larger JSON token budget."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -175,7 +180,11 @@ class VMLXClient:
         *,
         payload: Mapping[str, Any] | None = None,
         versioned: bool = True,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        request_timeout = self.timeout if timeout is None else float(timeout)
+        if not math.isfinite(request_timeout) or request_timeout <= 0:
+            raise ValueError("vMLX request timeout must be a positive number")
         headers = {"Accept": "application/json"}
         body: bytes | None = None
         if payload is not None:
@@ -199,7 +208,7 @@ class VMLXClient:
             method=method,
         )
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=request_timeout) as response:
                 status = getattr(response, "status", None)
                 if status is None and callable(getattr(response, "getcode", None)):
                     status = response.getcode()
@@ -266,6 +275,11 @@ class VMLXClient:
         *,
         max_tokens: int = 2048,
         temperature: float = 0.1,
+        response_format: Mapping[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        thinking_token_budget: int | None = None,
+        include_reasoning: bool | None = None,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence) or not messages:
             raise ValueError("vMLX messages must be a non-empty sequence")
@@ -284,15 +298,40 @@ class VMLXClient:
         temperature_value = float(temperature)
         if not math.isfinite(temperature_value) or not 0 <= temperature_value <= 2:
             raise ValueError("vMLX temperature must be a finite number from 0 to 2")
+        request_payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": copied_messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature_value,
+        }
+        if response_format is not None:
+            if not isinstance(response_format, Mapping):
+                raise ValueError("vMLX response_format must be an object")
+            request_payload["response_format"] = dict(response_format)
+        if reasoning_effort is not None:
+            if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+                raise ValueError("vMLX reasoning_effort must be non-empty text")
+            request_payload["reasoning_effort"] = reasoning_effort.strip()
+        if thinking_token_budget is not None:
+            if (
+                isinstance(thinking_token_budget, bool)
+                or not isinstance(thinking_token_budget, int)
+                or thinking_token_budget < 0
+            ):
+                raise ValueError("vMLX thinking_token_budget must be a non-negative integer")
+            request_payload["thinking_token_budget"] = thinking_token_budget
+        if include_reasoning is not None:
+            if not isinstance(include_reasoning, bool):
+                raise ValueError("vMLX include_reasoning must be a boolean")
+            request_payload["include_reasoning"] = include_reasoning
+        if chat_template_kwargs is not None:
+            if not isinstance(chat_template_kwargs, Mapping):
+                raise ValueError("vMLX chat_template_kwargs must be an object")
+            request_payload["chat_template_kwargs"] = dict(chat_template_kwargs)
         return self._request_json(
             "POST",
             "chat/completions",
-            payload={
-                "model": self.model,
-                "messages": copied_messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature_value,
-            },
+            payload=request_payload,
         )
 
     @staticmethod
@@ -349,6 +388,8 @@ def build_ssh_tunnel_argv(
     local_port: int,
     remote_port: int = 8067,
     identity_file: str | None = None,
+    *,
+    remote_host: str = "127.0.0.1",
 ) -> list[str]:
     if (
         not isinstance(host, str)
@@ -367,6 +408,8 @@ def build_ssh_tunnel_argv(
         raise ValueError("SSH user is invalid")
     local = _validated_port(local_port, "local_port")
     remote = _validated_port(remote_port, "remote_port")
+    if remote_host not in _ALLOWED_TUNNEL_REMOTE_HOSTS:
+        raise ValueError("SSH tunnel remote host is not allowed")
     identity_path: str | None = None
     if identity_file is not None:
         if not isinstance(identity_file, str) or not identity_file.strip():
@@ -410,7 +453,7 @@ def build_ssh_tunnel_argv(
         argv.extend(("-i", identity_path))
     argv.extend((
         "-L",
-        f"127.0.0.1:{local}:127.0.0.1:{remote}",
+        f"127.0.0.1:{local}:{remote_host}:{remote}",
         "--",
         f"{user}@{host}",
     ))
@@ -426,7 +469,8 @@ class Tunnel:
         remote_port: int = 8067,
         identity_file: str | None = None,
         *,
-        startup_timeout: float = 30.0,
+        remote_host: str = "127.0.0.1",
+        startup_timeout: float = 120.0,
         poll_interval: float = 0.05,
         shutdown_timeout: float = 3.0,
         popen_factory: Callable[..., Any] = subprocess.Popen,
@@ -440,12 +484,14 @@ class Tunnel:
             local_port,
             remote_port,
             identity_file=identity_file,
+            remote_host=remote_host,
         )
         startup_timeout = _positive_seconds(startup_timeout, "startup_timeout")
         poll_interval = _positive_seconds(poll_interval, "poll_interval")
         shutdown_timeout = _positive_seconds(shutdown_timeout, "shutdown_timeout")
         self.local_port = local_port
         self.remote_port = remote_port
+        self.remote_host = remote_host
         self.base_url = f"http://127.0.0.1:{local_port}"
         self.startup_timeout = float(startup_timeout)
         self.poll_interval = float(poll_interval)

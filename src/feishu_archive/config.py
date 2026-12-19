@@ -19,6 +19,15 @@ DEFAULT_MAIL_SYNC_HOUR = 4
 DEFAULT_MAIL_SYNC_MINUTE = 0
 DEFAULT_INSIGHTS_SYNC_HOUR = 4
 DEFAULT_INSIGHTS_SYNC_MINUTE = 30
+# Chat, Wiki and Mail are scheduled once per day before Insights. Keep their
+# freshness budget below a full day so a preflight failure that never creates a
+# new sync row cannot silently reuse yesterday's successful row. The 23-hour
+# budget still leaves almost the entire day available to historical backfill.
+DEFAULT_INSIGHTS_SOURCE_MAX_AGE_SECONDS = 23 * 60 * 60
+# Detailed meeting records are scheduled every five minutes. A shorter budget
+# makes a broken SSH lane visible without treating one delayed interval as an
+# outage.
+DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS = 15 * 60
 # The backfill LaunchAgent is a KeepAlive daemon; this interval is only its
 # launchd ThrottleInterval (minimum seconds between restarts after a crash).
 DEFAULT_INSIGHTS_BACKFILL_INTERVAL_SECONDS = 60
@@ -26,9 +35,9 @@ DEFAULT_INSIGHTS_BACKFILL_MAX_STEP_SECONDS = 30 * 60
 DEFAULT_INSIGHTS_BACKFILL_START_HOUR = 0
 DEFAULT_INSIGHTS_BACKFILL_END_HOUR = 24
 DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS = 60
-# Between two backfill steps where the previous step occupied the engine
-# itself, a short settle is enough; the full MIN_IDLE cooldown only applies
-# after external engine activity or on process start.
+# Legacy vMLX may use a short settle between two steps where the previous step
+# occupied the engine itself. Qwen214 always enforces at least the full 60-second
+# stable-counter interval, including continuation steps.
 DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS = 10
 # Loop pacing: retry delay while the engine is busy, while waiting for new
 # work in the monitoring state, and after a step error.
@@ -42,7 +51,28 @@ DEFAULT_INSIGHTS_BACKFILL_LOOP_YIELD_SECONDS = 20
 # After this many consecutive step errors the loop exits and lets launchd
 # apply ThrottleInterval before restarting it.
 DEFAULT_INSIGHTS_BACKFILL_LOOP_MAX_CONSECUTIVE_ERRORS = 10
+# Extremely dense days can make the reduce step fail deterministically: the
+# model emits runaway output that never parses as valid JSON, so every retry
+# burns a full step (~35 minutes) and the publish gate keeps the date stuck
+# forever. After this many consecutive reduce-degraded partial runs for the
+# same report date, the backfill accepts the deterministic fallback report
+# (which already carries degraded_reason/reduce_failure metadata) and
+# advances the cursor instead of retrying a hopeless reduce.
+DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS = 6
 DEFAULT_INSIGHTS_TIMEZONE = "Asia/Shanghai"
+INSIGHTS_PROVIDER_QWEN214 = "qwen214"
+INSIGHTS_PROVIDER_VMLX179 = "vmlx179"
+INSIGHTS_PROVIDERS = (INSIGHTS_PROVIDER_QWEN214, INSIGHTS_PROVIDER_VMLX179)
+DEFAULT_INSIGHTS_PROVIDER = INSIGHTS_PROVIDER_QWEN214
+DEFAULT_QWEN214_MODEL = "Qwen3.8-27B-FP8"
+DEFAULT_QWEN214_REMOTE_HOST = "192.168.100.214"
+DEFAULT_QWEN214_REMOTE_PORT = 8007
+DEFAULT_QWEN214_DAILY_LOCAL_PORT = 18137
+DEFAULT_QWEN214_BACKFILL_LOCAL_PORT = 18138
+DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION = "openai-json-object-no-thinking-v2"
+DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION = "prompt-json-v1"
+DEFAULT_INSIGHTS_MODEL = DEFAULT_QWEN214_MODEL
+DEFAULT_INSIGHTS_STRUCTURED_OUTPUT_VERSION = DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION
 DEFAULT_VMLX_HOST = "192.168.100.179"
 DEFAULT_VMLX_USER = "apple"
 DEFAULT_VMLX_MODEL = "vmlx/qwen3.8-27b-8bit"
@@ -144,6 +174,10 @@ class ArchivePaths:
     @property
     def insights_backfill_checkpoints(self) -> Path:
         return self.insights / "backfill-checkpoints"
+
+    @property
+    def qwen214_idle_observation(self) -> Path:
+        return self.insights / "qwen214-idle-observation.json"
 
     @property
     def mail(self) -> Path:

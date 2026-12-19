@@ -11,7 +11,7 @@ Feishu Archive 是一个本地优先的飞书离线归档 PoC。它只通过飞�
 
 ## 先看平台支持范围
 
-当前版本为 `0.6.1`，完整的“授权、同步、自动增量更新”链路仍以 macOS 为目标平台。Linux 和 Windows 可以复用部分源码，但不能在不改代码的情况下获得与 macOS 相同的完整同步能力。
+当前版本为 `0.6.4`，完整的“授权、同步、自动增量更新”链路仍以 macOS 为目标平台。Linux 和 Windows 可以复用部分源码，但不能在不改代码的情况下获得与 macOS 相同的完整同步能力。
 
 | 能力 | macOS 原生 | Linux 原生 | Windows 原生 | Windows + WSL2 |
 | --- | --- | --- | --- | --- |
@@ -260,14 +260,18 @@ pbpaste | ./bin/feishu-archive mail-configure --app-secret-stdin
 # 如需临时限时同步，可显式限定最近 30 天并调整容量上限
 ./bin/feishu-archive mail-sync --days 30 --max-mail-gib 10 --max-attachment-mib 1024
 
-# 手工执行与每日任务相同的 2 天重叠增量同步
+# 手工执行每日增量同步（至少回看 2 天，停更后自动扩展到缺口起点）
 ./bin/feishu-archive mail-scheduled-sync --days 2
 ```
 
 `wiki-rebuild` 用于阅读器升级后的本地迁移。它会保留已有消息、知识空间、正文原始块和资源文件，只重新生成正文 HTML 与离线导出。
 macOS 的 `scripts/install-local.sh` 会在启动新版阅读器前自动执行一次；渲染版本没有变化时会直接跳过。
 
-手工邮箱同步默认按飞书原始文件夹 ID 分页枚举收件箱、已发送、草稿、定时发送、垃圾箱、垃圾邮件、归档和全部自定义文件夹，覆盖 Mail OpenAPI 当前可获取的全部历史；定时发送按 `SCHEDULED` 标签枚举。只有显式传入 `--days N` 时才按飞书要求的系统别名或 `父目录/子目录` 路径执行限时搜索。阅读器中的“同步邮箱”同样执行全历史枚举；每天 04:00 的计划任务仍只重叠回看最近 2 天，用于补收延迟出现或状态变化的邮件。邮箱分页总预算默认为 5000 页。邮箱内容与附件合计默认最多写入 10 GiB，单个附件默认最多 1 GiB。可用空间低于 75 GiB 或磁盘使用率达到 97% 时，邮箱同步硬停止；可用空间低于 100 GiB 或使用率达到 95% 时，暂停下载附件并保留邮件同步结果。容量门槛是保护本机磁盘的运行条件，不应通过修改状态库或删除锁文件绕过。
+手工邮箱同步默认按飞书原始文件夹 ID 分页枚举收件箱、已发送、草稿、定时发送、垃圾箱、垃圾邮件、归档和全部自定义文件夹，覆盖 Mail OpenAPI 当前可获取的全部历史；定时发送按 `SCHEDULED` 标签枚举。只有显式传入 `--days N` 时才按飞书要求的系统别名或 `父目录/子目录` 路径执行限时搜索。阅读器中的“同步邮箱”同样执行全历史枚举；每天 04:00 的计划任务至少回看最近 2 天，停更后根据最后一轮正文完整的同步记录自动扩展回看范围，避免恢复后遗留中间日期。历史附件缺口通过手工全历史同步补齐。邮箱分页总预算默认为 5000 页。邮箱内容与附件合计默认最多写入 10 GiB，单个附件默认最多 1 GiB。可用空间低于 75 GiB 或磁盘使用率达到 97% 时，邮箱同步硬停止；可用空间低于 100 GiB 或使用率达到 95% 时，暂停下载附件并保留邮件同步结果。容量门槛是保护本机磁盘的运行条件，不应通过修改状态库或删除锁文件绕过。
+
+OAuth、磁盘容量、邮箱资料和文件夹枚举阶段的失败也会保存为同步记录，包含失败阶段和错误类型；阅读器不会继续把旧成功时间显示为最新任务结果。OAuth 返回 `invalid_grant`（例如错误码 `20037`）时需要重新完成 `mail-auth`，释放磁盘空间无法修复失效授权；程序不会输出 OAuth 错误描述中的凭据。
+
+邮件回补水位只按相接或重叠的正文同步区间推进。停更后仅手工同步最近一天，不会把中间未覆盖日期标成已完成；计划任务仍会回补该缺口，相关日期的洞察也会等待缺口补齐。
 
 ### 6. 安装 macOS 后台服务
 
@@ -305,7 +309,7 @@ command -v python3
 
 ### 7. 详细会议记录同步与日报刷新
 
-179 上的 `meeting-minutes/` 保持独立服务和局域网入口，但源码及原提交历史由本仓库统一管理。详细用法、输入权威规则、FunASR 模型和修订机制见 [meeting-minutes/README.md](meeting-minutes/README.md)。其中“整理详细会议记录”只使用 `http://192.168.100.214:8007` 上的精确模型 `Qwen3.8-27B-FP8`；这项约束不表示 Feishu Archive 的其他洞察任务必须使用同一模型。
+179 上的 `meeting-minutes/` 保持独立服务和局域网入口，但源码及原提交历史由本仓库统一管理。详细用法、输入权威规则、FunASR 模型和修订机制见 [meeting-minutes/README.md](meeting-minutes/README.md)。其中“整理详细会议记录”只使用 `http://192.168.100.214:8007` 上的精确模型 `Qwen3.8-27B-FP8`；0.6.4 的 Feishu Archive 每日洞察也默认选用该精确模型，但两者仍保持独立的调度和验收边界。
 
 Feishu Archive 不开放新的局域网同步 API。它使用已有 SSH 信任执行固定导出命令，只拉取已完成记录的结构化章节、会议日期、修订号、模型溯源与哈希，保存到独立的 `meeting-records.sqlite3`；录音、用户识别稿、FunASR 生成稿和服务器文件路径不会进入本机档案。
 
@@ -322,7 +326,7 @@ launchctl print "gui/$(id -u)/com.fermiwang.feishu-archive-meeting-records-sync"
 
 阅读器的人工刷新按钮沿用邮箱本机会话，并要求回环 Host/Origin、`X-Feishu-Archive-Action: insights-refresh` 确认头和独占 `insights.lock`。刷新成功会生成引用新修订的新运行，旧运行保留；模型繁忙、失败或未发布时待刷新状态不清除。会议同步失败只让日报覆盖状态显示“不完整”，不会阻断聊天、知识库和邮箱阅读。
 
-### 8. 每日洞察与本地 vMLX
+### 8. 每日洞察与 Qwen214
 
 每日洞察是聊天、知识库、邮箱和详细会议记录四条证据通道之上的只读派生层，保存到独立的
 `insights.sqlite3`，不会自动发送消息、创建飞书任务或修改知识库。默认以
@@ -330,26 +334,40 @@ launchctl print "gui/$(id -u)/com.fermiwang.feishu-archive-meeting-records-sync"
 <http://127.0.0.1:8765/?mode=insights>。因为报告可能包含邮件派生信息，相关 API
 沿用邮箱的本机会话与永久解锁策略。
 
-当前计划任务默认通过 SSH 回环隧道直达 `192.168.100.179` 的回环引擎 `11435`，
-正文不会在局域网明文传输；该路线不使用远端 `8067` 代理的认证和队列。若已经取得
-8067 的独立 Bearer，可显式切换到代理路线，凭据只从标准输入进入 macOS 钥匙串：
-
-```bash
-printf '%s' "$VMLINUX_BEARER_TOKEN" | ./bin/feishu-archive insights-configure --bearer-token-stdin
-./bin/feishu-archive insights-run --date 2026-08-12 --remote-port 8067
-./bin/feishu-archive insights-status
-```
-
-默认受控路线为（参数值应由模型管理员确认）：
+默认 provider 为 `qwen214`。客户端只连接字面回环 IP 上的本地端口；受限 SSH 隧道先到
+`192.168.100.179`，再从 179 固定转发到 `192.168.100.214:8007`，且只接受精确模型
+`Qwen3.8-27B-FP8`。日报和历史回填的本地端口分别为 `18137` 和 `18138`。这条路由不新增
+Bearer，也不会读取旧 vMLX 凭据。SSH 只保护本机到 179 的链路；179 到 214 是固定的内网
+HTTP 转发，不应表述为端到端加密。
 
 ```bash
 ./bin/feishu-archive insights-run \
-  --host 192.168.100.179 \
-  --user apple \
-  --identity-file "$HOME/.ssh/id_ed25519_feishu_archive" \
-  --model vmlx/gemma-4-31b-it-8bit \
-  --local-port 18135 \
-  --remote-port 11435
+  --date 2026-09-06 \
+  --provider qwen214 \
+  --model Qwen3.8-27B-FP8 \
+  --local-port 18137 \
+  --minimum-idle-seconds 60 \
+  --no-activate
+./bin/feishu-archive insights-status
+```
+
+正常当日日报不传 `--no-activate`；历史重算可使用该参数保存结果而不覆盖首页当前日报。
+provider、精确模型、结构化输出版本、`activate` 和 `include_carryover` 都进入运行身份与缓存键，
+切换 provider 或请求语义时不会复用旧结果。
+
+Qwen214 请求固定携带 `reasoning_effort=none`、`thinking_token_budget=0`、
+`include_reasoning=false` 和 `chat_template_kwargs.enable_thinking=false`。这套请求语义以
+`openai-json-object-no-thinking-v2` 进入运行、缓存和回填 campaign 身份，不能复用旧请求语义的结果。
+只有 `finish_reason=stop` 且正文为非空、严格 JSON 对象的响应才算成功；响应达到 token 上限、
+为空或不是有效 JSON 时，会重新经过同一负荷门禁并只用 16384 token 预算重试一次。第二次仍失败、
+模型拒答或以其他原因结束时保持失败，不发布不完整日报。
+
+仅在需要兼容旧路由时才显式选择 `vmlx179`。使用 8067 时，独立 Bearer 仍只从标准输入进入
+macOS 钥匙串：
+
+```bash
+printf '%s' "$VMLINUX_BEARER_TOKEN" | ./bin/feishu-archive insights-configure --bearer-token-stdin
+./bin/feishu-archive insights-run --provider vmlx179 --remote-port 8067
 ```
 
 隧道禁用用户 SSH 配置和 agent 身份注入；自定义名称的专用私钥必须用 `--identity-file` 指向现有绝对路径。默认身份文件可在 `src/feishu_archive/config.py` 的 `DEFAULT_VMLX_IDENTITY_FILE` 中配置，后台任务会采用该值。不要把私钥复制进仓库。
@@ -367,6 +385,9 @@ printf '%s' "$VMLINUX_BEARER_TOKEN" | ./bin/feishu-archive insights-configure --
 邮件正文和附件元数据；其他未知或混合的 `partial` 状态仍会阻止报告发布。
 降级或任一源通道覆盖不完整的运行记为 `partial`，不会替换上一份已发布日报，也不会
 更新任务或机会台账。
+各来源还必须在当前运行时保持新鲜：聊天、知识库和邮箱最近完成同步须在 23 小时以内，
+会议记录须在 15 分钟以内；该判断也适用于历史回填。旧的成功记录或仅附件受限的
+`partial` 记录不能无限期作为完整覆盖。计划日报未发布时返回非零退出码，便于调度器识别业务失败。
 
 历史回填由独立 LaunchAgent 自主运行，不依赖 Codex 会话。它从本地四条证据通道中实际观察到的
 最早日期开始，按自然日严格向最近日期推进，目标上界始终包含“昨日”。只有源快照、模型、
@@ -381,23 +402,21 @@ printf '%s' "$VMLINUX_BEARER_TOKEN" | ./bin/feishu-archive insights-configure --
 日期报告。
 
 回填任务以 KeepAlive 常驻进程全天候运行，不再按固定间隔定时唤醒，也不设置 06:00–22:00 运行窗口或跨午夜截止点。
-它以 `insights-backfill-step --loop` 循环执行：只要 192.168.100.179 上 11435 引擎空闲，就从最早日期向最近日期
-连续执行回填步骤；引擎繁忙时每 30 秒轮询一次，等待空闲后继续。每个日期步骤提交前连续两次读取 11435
-`/health`，要求模型精确匹配、`scheduler.num_running=0`、`num_waiting=0`；进程启动后或观察到外部引擎活动后的
-首次提交要求模型至少空闲 60 秒，而由上一步自身占用引擎后的连续步骤只要求 10 秒空闲沉降，空闲即可接续执行。
-每个 Map/Reduce 请求前还会再次检查调度器，遇到短时繁忙最多等待 15 分钟。健康
-字段缺失、模型不匹配或探测失败时门禁保持关闭并轮询等待。vMLX 冷启动时若唯一缺失字段是尚未初始化的
-`last_request_time`，系统会在确认模型匹配且队列为空后发起一次不含档案内容的最小预热请求，随后
-按空闲冷却门槛延期；下一轮可自主恢复，不依赖人工或 Codex 先调用模型。未完整生成的历史日报不发布，
-单次回填步骤最多运行 30 分钟，到点后下一步从分片断点继续；每一步独立获取和释放 `insights.lock`，不会长期
+它以 `insights-backfill-step --loop` 循环执行，日报和回填的每个模型请求都使用同一套 Qwen214 门禁。
+`/v1/models` 与 `/metrics` 的单次探测超时为 10 秒，生成请求超时为 3600 秒；探测不会临时改写共享客户端超时。
+门禁只读取精确 `model_name=Qwen3.8-27B-FP8` 且 `engine=0` 的指标，要求
+`num_requests_running=0` 和 `num_requests_waiting=0`，同时 `prompt_tokens_total`、
+`generation_tokens_total` 与全部 `finished_reason` 系列的 `request_success_total` 连续稳定至少 60 秒。
+相邻样本最多间隔 35 秒；队列繁忙、任一计数器增减、系列新增或消失、字段缺失、模型不匹配、传输或探测失败，
+都会清除已观察的空闲时间。因此两次空队列样本之间完成的短请求也会由计数器变化捕获。
+未完整生成的历史日报不发布。每个回填步骤采用 30 分钟的新请求提交预算；已提交的请求仍受单次 3600 秒超时约束，
+不会在 30 分钟点强制取消，后续步骤从分片断点续跑。每一步独立获取和释放 `insights.lock`，不会长期
 占用而阻塞 04:30 常规日报。连续 10 步出错时循环进程主动退出，由 launchd 的 ThrottleInterval 延迟后自动重启。
-常驻回填使用独立的本地隧道端口 18136，不会与常规日报的 18135 隧道冲突。
-直连 11435 的常规日报也在每个 Map/Reduce 前执行相同引擎门禁。回填日志以及
+常驻回填使用独立的本地隧道端口 18138，不会与常规日报的 18137 隧道冲突。回填日志以及
 计划任务的常规日报日志只写日期、状态和错误码，不写报告或邮件派生正文。
 
-当前 8067 代理没有不含正文的队列摘要端点，且本机尚未配置其 Bearer；系统不会读取会返回
-`question` 正文的 `/api/queue`。因此负荷门禁采用 11435 引擎的连续稳定采样，降低与代理任务
-竞争的概率，但不把它表述为跨 8067/11435 的原子队列预约。
+该门禁是提交前的建议性负荷判断，不是 214 服务端的原子容量预约；门禁通过与实际提交之间仍可能出现竞争。
+HTTP 健康、模型目录和空闲门禁通过都不等于真实日报生成已验收；发布前仍需用一个指定日期完成真实推理和业务回读。
 
 可手工查看状态或触发一个受同样门禁约束的步骤：
 
@@ -678,7 +697,7 @@ sh -n scripts/uninstall-local.sh
 - 当前完整正文适配覆盖新版文档和普通文件；旧版文档、电子表格、多维表格、思维笔记、幻灯片及第三方组件只保存目录元数据。
 - 知识库附件同样限制单文件不超过 100 MB；超限或受防泄密策略限制时，正文仍会保留并记录资源错误。
 - 邮箱通道只覆盖 Mail OpenAPI 和当前 OAuth 用户可见的数据，不尝试从 IMAP 或飞书客户端私有数据库补齐；被删除、超出接口可见范围或受租户策略限制的邮件无法恢复。
-- 邮箱手工同步默认按文件夹 ID 覆盖 7 个系统目录与 Mail OpenAPI 返回的全部自定义文件夹的全部可获取历史；每天 04:00 仍按 2 天重叠窗口增量同步。可用范围仍受租户保留策略、当前用户权限和 Mail OpenAPI 可见性约束；远端永久删除尚不会自动映射为本地删除或墓碑记录。
+- 邮箱手工同步默认按文件夹 ID 覆盖 7 个系统目录与 Mail OpenAPI 返回的全部自定义文件夹的全部可获取历史；每天 04:00 使用至少 2 天的重叠窗口，停更后自动扩展到最后完整同步之后的缺口。可用范围仍受租户保留策略、当前用户权限和 Mail OpenAPI 可见性约束；远端永久删除尚不会自动映射为本地删除或墓碑记录。
 
 飞书接口参考：
 

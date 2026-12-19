@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from feishu_archive.config import (
+    DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS,
+    DEFAULT_INSIGHTS_SOURCE_MAX_AGE_SECONDS,
+)
 from feishu_archive.database import ArchiveDatabase
 from feishu_archive.insights_sources import (
     archive_history_bounds,
@@ -260,6 +264,371 @@ class InsightsSourcesTests(unittest.TestCase):
 
         self.assertFalse(mixed_coverage["complete"])
         self.assertIn("mail 最近同步未成功", mixed_coverage["blocking_issues"])
+
+    def test_historical_report_uses_current_sync_freshness_reference(self) -> None:
+        now_ms = 2_000_000_000_000
+        chat_run = self.archive.start_sync_job("test")
+        self.archive.finish_sync_job(chat_run, status="success")
+        wiki_run = self.archive.start_wiki_sync_run("test", [])
+        self.archive.finish_wiki_sync_run(wiki_run, status="success")
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        mail_run = self.mail.start_sync_run(mailbox_id, "test")
+        self.mail.finish_sync_run(mail_run, status="success")
+        finished_at = now_ms - 60_000
+        with self.archive.connection() as con:
+            con.execute(
+                "UPDATE sync_jobs SET finished_at=? WHERE id=?",
+                (finished_at, chat_run),
+            )
+            con.execute(
+                "UPDATE wiki_sync_runs SET finished_at=? WHERE id=?",
+                (finished_at, wiki_run),
+            )
+        with self.mail.connection() as con:
+            con.execute(
+                "UPDATE sync_runs SET finished_at=? WHERE id=?",
+                (finished_at, mail_run),
+            )
+
+        coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+            now_ms=now_ms,
+        )["coverage"]
+
+        self.assertTrue(coverage["complete"])
+        self.assertEqual(coverage["blocking_issues"], [])
+        self.assertEqual(
+            {lane: item["fresh"] for lane, item in coverage["freshness"].items()},
+            {"chat": True, "mail": True, "wiki": True},
+        )
+        self.assertTrue(
+            all(item["checked_at"] == now_ms for item in coverage["freshness"].values())
+        )
+
+    def test_mail_freshness_blocks_only_a_known_unbridged_later_gap(self) -> None:
+        zone = ZoneInfo("Asia/Shanghai")
+
+        def timestamp(year: int, month: int, day: int, hour: int = 0) -> int:
+            return int(datetime(year, month, day, hour, tzinfo=zone).timestamp() * 1000)
+
+        day_ms = 24 * 60 * 60 * 1000
+        now_ms = timestamp(2026, 11, 15, 10)
+        fresh = now_ms - 60_000
+        chat_run = self.archive.start_sync_job("test")
+        self.archive.finish_sync_job(chat_run, status="success")
+        wiki_run = self.archive.start_wiki_sync_run("test", [])
+        self.archive.finish_wiki_sync_run(wiki_run, status="success")
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        old_end = timestamp(2026, 8, 28, 4)
+        old_run = self.mail.start_sync_run(
+            mailbox_id,
+            "scheduled",
+            window_start=old_end - 2 * day_ms,
+            window_end=old_end,
+            coverage_scope="all_folders",
+        )
+        self.mail.finish_sync_run(old_run, status="success", stage="complete")
+        latest_day = self.mail.start_sync_run(
+            mailbox_id,
+            "manual",
+            window_start=now_ms - day_ms,
+            window_end=now_ms,
+            coverage_scope="all_folders",
+        )
+        self.mail.finish_sync_run(latest_day, status="success", stage="complete")
+        with self.archive.connection() as con:
+            con.execute(
+                "UPDATE sync_jobs SET finished_at=? WHERE id=?",
+                (fresh, chat_run),
+            )
+            con.execute(
+                "UPDATE wiki_sync_runs SET finished_at=? WHERE id=?",
+                (fresh, wiki_run),
+            )
+        with self.mail.connection() as con:
+            con.execute(
+                "UPDATE sync_runs SET finished_at=? WHERE id=?",
+                (fresh, latest_day),
+            )
+
+        gapped = extract_daily_sources(
+            self.archive,
+            self.mail,
+            "2026-09-06",
+            "Asia/Shanghai",
+            now_ms=now_ms,
+        )["coverage"]
+        self.assertFalse(gapped["complete"])
+        self.assertTrue(gapped["freshness"]["mail"]["fresh"])
+        self.assertIn(
+            "mail 同步时间范围存在未桥接缺口",
+            gapped["blocking_issues"],
+        )
+
+        historical = extract_daily_sources(
+            self.archive,
+            self.mail,
+            "2024-05-01",
+            "Asia/Shanghai",
+            now_ms=now_ms,
+        )["coverage"]
+        self.assertTrue(historical["complete"])
+
+        bridge = self.mail.start_sync_run(
+            mailbox_id,
+            "manual",
+            window_start=now_ms - 83 * day_ms,
+            window_end=now_ms,
+            coverage_scope="all_folders",
+        )
+        self.mail.finish_sync_run(bridge, status="success", stage="complete")
+        with self.mail.connection() as con:
+            con.execute(
+                "UPDATE sync_runs SET finished_at=? WHERE id=?",
+                (fresh, bridge),
+            )
+        repaired = extract_daily_sources(
+            self.archive,
+            self.mail,
+            "2026-09-06",
+            "Asia/Shanghai",
+            now_ms=now_ms,
+        )["coverage"]
+        self.assertTrue(repaired["complete"])
+        self.assertNotIn(
+            "mail 同步时间范围存在未桥接缺口",
+            repaired["blocking_issues"],
+        )
+
+    def test_accepted_sync_statuses_expire_at_freshness_limit(self) -> None:
+        now_ms = 2_000_000_000_000
+        chat_run = self.archive.start_sync_job("test")
+        self.archive.finish_sync_job(chat_run, status="success")
+        wiki_run = self.archive.start_wiki_sync_run("test", [])
+        self.archive.finish_wiki_sync_run(wiki_run, status="success")
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        mail_run = self.mail.start_sync_run(mailbox_id, "test")
+        self.mail.finish_sync_run(
+            mail_run,
+            status="partial",
+            error="邮件 message-a 的附件因磁盘阈值未下载",
+        )
+        finished_at = now_ms - DEFAULT_INSIGHTS_SOURCE_MAX_AGE_SECONDS * 1000
+        with self.archive.connection() as con:
+            con.execute(
+                "UPDATE sync_jobs SET finished_at=? WHERE id=?",
+                (finished_at, chat_run),
+            )
+            con.execute(
+                "UPDATE wiki_sync_runs SET finished_at=? WHERE id=?",
+                (finished_at, wiki_run),
+            )
+        with self.mail.connection() as con:
+            con.execute(
+                "UPDATE sync_runs SET finished_at=? WHERE id=?",
+                (finished_at, mail_run),
+            )
+
+        coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+            now_ms=now_ms,
+        )["coverage"]
+
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(
+            set(coverage["blocking_issues"]),
+            {
+                "chat 最近同步已过期",
+                "mail 最近同步已过期",
+                "wiki 最近同步已过期",
+            },
+        )
+        self.assertTrue(
+            all(
+                item["reason"] == "sync_too_old" and not item["fresh"]
+                for item in coverage["freshness"].values()
+            )
+        )
+
+    def test_meeting_freshness_uses_short_polling_budget(self) -> None:
+        now_ms = 2_000_000_000_000
+        chat_run = self.archive.start_sync_job("test")
+        self.archive.finish_sync_job(chat_run, status="success")
+        wiki_run = self.archive.start_wiki_sync_run("test", [])
+        self.archive.finish_wiki_sync_run(wiki_run, status="success")
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        mail_run = self.mail.start_sync_run(mailbox_id, "test")
+        self.mail.finish_sync_run(mail_run, status="success")
+        with self.archive.connection() as con:
+            con.execute(
+                "UPDATE sync_jobs SET finished_at=? WHERE id=?",
+                (now_ms - 60_000, chat_run),
+            )
+            con.execute(
+                "UPDATE wiki_sync_runs SET finished_at=? WHERE id=?",
+                (now_ms - 60_000, wiki_run),
+            )
+        with self.mail.connection() as con:
+            con.execute(
+                "UPDATE sync_runs SET finished_at=? WHERE id=?",
+                (now_ms - 60_000, mail_run),
+            )
+
+        class MeetingDatabase:
+            def evidence_for_day(self, _day, _timezone):
+                return []
+
+            def status(self):
+                return {
+                    "status": "success",
+                    "finished_at": (
+                        now_ms - DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS * 1000
+                    ),
+                    "cursor": 1,
+                    "error": None,
+                }
+
+        coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+            MeetingDatabase(),
+            now_ms=now_ms,
+        )["coverage"]
+
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(coverage["blocking_issues"], ["meeting 最近同步已过期"])
+        self.assertEqual(
+            coverage["freshness"]["meeting"]["max_age_seconds"],
+            DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS,
+        )
+
+    def test_subset_syncs_do_not_claim_full_source_coverage(self) -> None:
+        chat_job = self.archive.start_sync_job("scheduled")
+        self.archive.finish_sync_job(chat_job, status="success")
+        chat_subset = self.archive.start_sync_run(["oc-selected"], 2)
+        self.archive.finish_sync_run(chat_subset, status="success")
+
+        wiki_full = self.archive.start_wiki_sync_run("scheduled", [])
+        self.archive.finish_wiki_sync_run(wiki_full, status="success")
+        wiki_subset = self.archive.start_wiki_sync_run("manual", ["space-selected"])
+        self.archive.finish_wiki_sync_run(wiki_subset, status="success")
+
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        mail_full = self.mail.start_sync_run(
+            mailbox_id,
+            "scheduled",
+            coverage_scope="all_folders",
+        )
+        self.mail.finish_sync_run(mail_full, status="success")
+        mail_subset = self.mail.start_sync_run(
+            mailbox_id,
+            "manual",
+            coverage_scope="selected_folders",
+        )
+        self.mail.finish_sync_run(mail_subset, status="success")
+
+        coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+        )["coverage"]
+
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(coverage["latest_sync"]["chat"]["record_type"], "chat_job")
+        self.assertEqual(
+            coverage["latest_sync"]["wiki"]["requested_space_ids_json"],
+            '["space-selected"]',
+        )
+        self.assertEqual(
+            coverage["latest_sync"]["mail"]["coverage_scope"],
+            "selected_folders",
+        )
+        self.assertEqual(
+            set(coverage["blocking_issues"]),
+            {
+                "mail 最近同步范围不完整",
+                "wiki 最近同步范围不完整",
+            },
+        )
+
+    def test_legacy_mail_scope_is_full_only_for_scheduled_runs(self) -> None:
+        chat_job = self.archive.start_sync_job("scheduled")
+        self.archive.finish_sync_job(chat_job, status="success")
+        wiki_run = self.archive.start_wiki_sync_run("scheduled", [])
+        self.archive.finish_wiki_sync_run(wiki_run, status="success")
+        mailbox_id = self.mail.upsert_mailbox(
+            {
+                "mailbox_id": "owner@example.com",
+                "primary_email_address": "owner@example.com",
+            }
+        )
+        legacy_scheduled = self.mail.start_sync_run(
+            mailbox_id,
+            "scheduled",
+            coverage_scope="legacy_unknown",
+        )
+        self.mail.finish_sync_run(legacy_scheduled, status="success")
+
+        scheduled_coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+        )["coverage"]
+        self.assertTrue(scheduled_coverage["complete"])
+
+        legacy_manual = self.mail.start_sync_run(
+            mailbox_id,
+            "manual",
+            coverage_scope="legacy_unknown",
+        )
+        self.mail.finish_sync_run(legacy_manual, status="success")
+        manual_coverage = extract_daily_sources(
+            self.archive,
+            self.mail,
+            DAY,
+            TIMEZONE,
+        )["coverage"]
+
+        self.assertFalse(manual_coverage["complete"])
+        self.assertIn(
+            "mail 最近同步范围不完整",
+            manual_coverage["blocking_issues"],
+        )
 
     def test_wiki_deduplicates_obj_token_and_marks_created_and_edited(self) -> None:
         with self.archive.connection() as con:

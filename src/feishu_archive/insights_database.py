@@ -790,6 +790,66 @@ class InsightsDatabase:
                     return self._run_with_citations(con, row)
         return None
 
+    def consecutive_reduce_degraded_partials(
+        self,
+        *,
+        report_date: str,
+        timezone: str,
+        model_id: str,
+        prompt_version: str,
+        config_requirements: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Count the newest unbroken streak of reduce-degraded partial runs.
+
+        Used by the historical backfill to decide whether a date's
+        deterministic fallback report should be accepted: scanning rows for
+        the date newest-first, the streak ends at the first row that is not a
+        partial run whose report carries reduce_failure metadata (a success,
+        an error, or a partial degraded for another reason all break it).
+        In-flight rows neither extend nor break the streak: only one step
+        runs at a time under the insights lock, so a "running" row seen here
+        is a stale leftover from a killed process.
+        Returns the streak length and the id of its newest run.
+        """
+        streak = 0
+        latest_run_id: int | None = None
+        with self.connection() as con:
+            rows = con.execute(
+                """
+                SELECT id, status, report_json, config_json FROM analysis_runs
+                WHERE report_date=? AND timezone=? AND model_id=? AND prompt_version=?
+                ORDER BY id DESC
+                """,
+                (
+                    str(report_date),
+                    str(timezone),
+                    str(model_id),
+                    str(prompt_version),
+                ),
+            ).fetchall()
+            for row in rows:
+                if row["status"] == "running":
+                    continue
+                if config_requirements:
+                    config = _mapping(row["config_json"])
+                    if any(
+                        config.get(key) != value
+                        for key, value in config_requirements.items()
+                    ):
+                        # A finalized run under another provider/request identity
+                        # ends this identity's consecutive streak. In-flight rows
+                        # remain stale-process noise and neither extend nor break it.
+                        break
+                if row["status"] != "partial":
+                    break
+                report = _mapping(row["report_json"])
+                if not report.get("reduce_failure"):
+                    break
+                streak += 1
+                if latest_run_id is None:
+                    latest_run_id = int(row["id"])
+        return {"streak": streak, "latest_run_id": latest_run_id}
+
     def latest_successful_report_for_mode(
         self, report_date: str, analysis_mode: str, *, timezone: str | None = None
     ) -> dict[str, Any] | None:

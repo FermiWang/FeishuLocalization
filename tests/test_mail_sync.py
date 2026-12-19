@@ -9,10 +9,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from feishu_archive.config import ArchivePaths
+from feishu_archive.feishu import FeishuAPIError
 from feishu_archive.mail_database import MailDatabase
 from feishu_archive.mail_provider import FakeMailProvider
 from feishu_archive.mail_sync import (
     MailAuthorizationError,
+    MailCapacityError,
     MailSyncPartialError,
     MailSyncer,
 )
@@ -233,9 +235,67 @@ class MailSyncTests(unittest.TestCase):
                 MailSyncer(self.database, self.provider, self.paths).sync(days=1)
 
         after = self.database.status()
-        self.assertEqual(after, before)
+        for key in ("mailboxes", "folders", "messages", "attachments", "blobs", "blob_bytes"):
+            self.assertEqual(after[key], before[key])
         self.assertEqual(self.database.list_mailboxes(), [])
         self.assertEqual(self.provider.calls, [("granted_scopes", {})])
+        latest = self.database.latest_sync_run()
+        self.assertEqual(latest["status"], "error")
+        self.assertEqual(latest["stage"], "authorization")
+        self.assertEqual(latest["error_class"], "oauth_scope")
+        self.assertNotIn("message.body:read", latest["error"])
+
+    def test_oauth_invalid_grant_is_audited_without_provider_description(self) -> None:
+        with (
+            patch("feishu_archive.mail_sync.shutil.disk_usage", return_value=self.disk_usage),
+            patch.object(
+                self.provider,
+                "granted_scopes",
+                side_effect=FeishuAPIError(
+                    "invalid_grant refresh_token=TOP-SECRET body=PRIVATE",
+                    status=400,
+                    code=20037,
+                ),
+            ),
+        ):
+            with self.assertRaises(FeishuAPIError):
+                MailSyncer(self.database, self.provider, self.paths).sync(days=1)
+
+        latest = self.database.latest_sync_run()
+        self.assertEqual(latest["stage"], "authorization")
+        self.assertEqual(latest["error_class"], "oauth_invalid_grant")
+        self.assertIn("HTTP 400", latest["error"])
+        self.assertIn("Feishu code 20037", latest["error"])
+        self.assertNotIn("TOP-SECRET", latest["error"])
+        self.assertNotIn("PRIVATE", latest["error"])
+
+    def test_capacity_profile_and_folders_preflight_failures_are_audited(self) -> None:
+        low_disk = SimpleNamespace(total=500 * 1024**3, used=499 * 1024**3, free=1024**3)
+        with patch("feishu_archive.mail_sync.shutil.disk_usage", return_value=low_disk):
+            with self.assertRaises(MailCapacityError):
+                MailSyncer(self.database, self.provider, self.paths).sync(days=1)
+        self.assertEqual(self.database.latest_sync_run()["stage"], "capacity")
+
+        with (
+            patch("feishu_archive.mail_sync.shutil.disk_usage", return_value=self.disk_usage),
+            patch.object(self.provider, "profile", side_effect=ValueError("PRIVATE-BODY")),
+        ):
+            with self.assertRaises(ValueError):
+                MailSyncer(self.database, self.provider, self.paths).sync(days=1)
+        profile_run = self.database.latest_sync_run()
+        self.assertEqual(profile_run["stage"], "profile")
+        self.assertNotIn("PRIVATE-BODY", profile_run["error"])
+
+        with (
+            patch("feishu_archive.mail_sync.shutil.disk_usage", return_value=self.disk_usage),
+            patch.object(self.provider, "list_folders", side_effect=RuntimeError("TOKEN-SECRET")),
+        ):
+            with self.assertRaises(RuntimeError):
+                MailSyncer(self.database, self.provider, self.paths).sync(days=1)
+        folder_run = self.database.latest_sync_run()
+        self.assertEqual(folder_run["stage"], "folders")
+        self.assertEqual(folder_run["error_class"], "unexpected")
+        self.assertNotIn("TOKEN-SECRET", folder_run["error"])
 
     def test_offline_access_not_echoed_by_access_token_does_not_block_manual_sync(self) -> None:
         self.provider.granted_scope_values.discard("offline_access")
@@ -762,7 +822,10 @@ class MailSyncTests(unittest.TestCase):
                 MailSyncer(self.database, self.provider, self.paths).sync(days=1)
 
         self.assertEqual(self.database.list_mailboxes(), [])
-        self.assertIsNone(self.database.latest_sync_run())
+        latest = self.database.latest_sync_run()
+        self.assertEqual(latest["status"], "error")
+        self.assertEqual(latest["stage"], "selection")
+        self.assertEqual(latest["coverage_scope"], "all_folders")
 
 
 if __name__ == "__main__":

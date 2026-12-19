@@ -6,12 +6,13 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Sequence
 
 
-MAIL_SCHEMA_VERSION = 1
+MAIL_SCHEMA_VERSION = 2
 
 
 _MIGRATIONS: dict[int, str] = {
@@ -269,6 +270,14 @@ CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
         new.sender_address, new.participants_text
     );
 END;
+""",
+    2: """
+ALTER TABLE sync_runs ADD COLUMN stage TEXT NOT NULL DEFAULT 'sync';
+ALTER TABLE sync_runs ADD COLUMN error_class TEXT;
+ALTER TABLE sync_runs ADD COLUMN coverage_scope TEXT NOT NULL DEFAULT 'legacy_unknown';
+
+CREATE INDEX idx_sync_runs_status
+    ON sync_runs(status, id DESC);
 """,
 }
 
@@ -1540,32 +1549,106 @@ class MailDatabase:
 
     def start_sync_run(
         self,
-        mailbox_id: int,
+        mailbox_id: int | None,
         trigger: str,
         *,
         window_start: int | None = None,
         window_end: int | None = None,
+        stage: str = "preflight",
+        coverage_scope: str = "all_folders",
     ) -> int:
         now = _now_ms()
+        stage = _operational_label(stage, "stage")
+        coverage_scope = _operational_label(coverage_scope, "coverage_scope")
+        with self.transaction() as con:
+            if mailbox_id is None:
+                con.execute(
+                    """
+                    UPDATE sync_runs
+                    SET finished_at=?, status='error',
+                        error=COALESCE(error, '上次邮件同步任务异常中断'),
+                        error_class=COALESCE(error_class, 'interrupted')
+                    WHERE mailbox_id IS NULL AND status='running'
+                    """,
+                    (now,),
+                )
+            else:
+                con.execute(
+                    """
+                    UPDATE sync_runs
+                    SET finished_at=?, status='error',
+                        error=COALESCE(error, '上次邮件同步任务异常中断'),
+                        error_class=COALESCE(error_class, 'interrupted')
+                    WHERE mailbox_id=? AND status='running'
+                    """,
+                    (now, mailbox_id),
+                )
+            cursor = con.execute(
+                """
+                INSERT INTO sync_runs(
+                    mailbox_id, trigger, started_at, window_start, window_end,
+                    stage, coverage_scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mailbox_id,
+                    trigger,
+                    now,
+                    window_start,
+                    window_end,
+                    stage,
+                    coverage_scope,
+                ),
+            )
+        return int(cursor.lastrowid)
+
+    def bind_sync_run_mailbox(
+        self,
+        run_id: int,
+        mailbox_id: int,
+        *,
+        stage: str | None = None,
+    ) -> None:
+        """Attach a preflight attempt to its mailbox without replacing history."""
+
+        now = _now_ms()
+        normalized_stage = _operational_label(stage, "stage") if stage is not None else None
         with self.transaction() as con:
             con.execute(
                 """
                 UPDATE sync_runs
                 SET finished_at=?, status='error',
-                    error=COALESCE(error, '上次邮件同步任务异常中断')
-                WHERE mailbox_id=? AND status='running'
+                    error=COALESCE(error, '上次邮件同步任务异常中断'),
+                    error_class=COALESCE(error_class, 'interrupted')
+                WHERE mailbox_id=? AND status='running' AND id<>?
                 """,
-                (now, mailbox_id),
+                (now, mailbox_id, run_id),
             )
-            cursor = con.execute(
-                """
-                INSERT INTO sync_runs(
-                    mailbox_id, trigger, started_at, window_start, window_end
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (mailbox_id, trigger, now, window_start, window_end),
+            if normalized_stage is None:
+                updated = con.execute(
+                    "UPDATE sync_runs SET mailbox_id=? WHERE id=? AND status='running'",
+                    (mailbox_id, run_id),
+                )
+            else:
+                updated = con.execute(
+                    """
+                    UPDATE sync_runs SET mailbox_id=?, stage=?
+                    WHERE id=? AND status='running'
+                    """,
+                    (mailbox_id, normalized_stage, run_id),
+                )
+            if updated.rowcount != 1:
+                raise ValueError("待绑定的邮件同步任务不存在或已结束")
+
+    def update_sync_run_stage(self, run_id: int, stage: str) -> None:
+        normalized = _operational_label(stage, "stage")
+        with self.connection() as con:
+            updated = con.execute(
+                "UPDATE sync_runs SET stage=? WHERE id=? AND status='running'",
+                (normalized, run_id),
             )
-        return int(cursor.lastrowid)
+        if updated.rowcount != 1:
+            raise ValueError("待更新的邮件同步任务不存在或已结束")
 
     def finish_sync_run(
         self,
@@ -1573,6 +1656,8 @@ class MailDatabase:
         *,
         status: str,
         error: str | None = None,
+        stage: str | None = None,
+        error_class: str | None = None,
         **counts: int,
     ) -> None:
         allowed = {
@@ -1595,6 +1680,10 @@ class MailDatabase:
             "status": status,
             "error": error,
         }
+        if stage is not None:
+            values["stage"] = _operational_label(stage, "stage")
+        if error_class is not None:
+            values["error_class"] = _operational_label(error_class, "error_class")
         values.update({key: int(value) for key, value in counts.items() if key in allowed})
         assignments = ", ".join(f"{key}=?" for key in values)
         with self.connection() as con:
@@ -1609,10 +1698,140 @@ class MailDatabase:
                 row = con.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
             else:
                 row = con.execute(
-                    "SELECT * FROM sync_runs WHERE mailbox_id=? ORDER BY id DESC LIMIT 1",
+                    """
+                    SELECT * FROM sync_runs
+                    WHERE mailbox_id=? OR mailbox_id IS NULL
+                    ORDER BY id DESC LIMIT 1
+                    """,
                     (mailbox_id,),
                 ).fetchone()
         return dict(row) if row else None
+
+    def recovery_plan(
+        self,
+        mailbox_id: int | None = None,
+        *,
+        now_ms: int | None = None,
+        safety_days: int = 1,
+    ) -> dict[str, Any]:
+        """Return a metadata-only bounded recovery plan for content and attachments.
+
+        A successful run is usable content coverage. A partial run is also usable
+        when every error is confined to attachment bytes; message bodies and
+        attachment metadata were still archived.
+        Unresolved attachment rows are planned separately so the daily content
+        lane does not repeatedly rescan a long history while free space is low.
+        """
+
+        if safety_days < 0:
+            raise ValueError("safety_days 不能小于 0")
+        current = int(now_ms if now_ms is not None else _now_ms())
+        if current < 0:
+            raise ValueError("now_ms 不能小于 0")
+
+        mailbox_filter = (
+            "" if mailbox_id is None else " AND (mailbox_id=? OR mailbox_id IS NULL)"
+        )
+        mailbox_params: tuple[Any, ...] = () if mailbox_id is None else (mailbox_id,)
+        with self.connection() as con:
+            attempts = [
+                dict(row)
+                for row in con.execute(
+                    """
+                    SELECT * FROM sync_runs
+                    WHERE finished_at IS NOT NULL
+                    """ + mailbox_filter + " ORDER BY id DESC",
+                    mailbox_params,
+                ).fetchall()
+            ]
+            latest_global = con.execute(
+                "SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            attachment_row = con.execute(
+                """
+                SELECT COUNT(*) AS unresolved,
+                       MIN(COALESCE(m.received_date, m.send_date, m.archived_at))
+                           AS earliest_message_at
+                FROM attachments a
+                JOIN messages m ON m.id=a.message_id
+                WHERE (a.blob_id IS NULL
+                       OR a.status NOT IN ('downloaded', 'available', 'quarantined'))
+                """ + ("" if mailbox_id is None else " AND m.mailbox_id=?"),
+                mailbox_params,
+            ).fetchone()
+
+        continuity = continuous_mail_content_coverage(attempts)
+        covered_through = continuity["covered_through"]
+        last_usable_run_id = continuity["last_usable_run_id"]
+        discontinuous_run_ids = set(continuity["discontinuous_run_ids"])
+        incomplete_after_coverage = 0
+        if last_usable_run_id is not None:
+            incomplete_after_coverage = sum(
+                1
+                for row in attempts
+                if int(row["id"]) > last_usable_run_id
+                and (
+                    int(row["id"]) in discontinuous_run_ids
+                    or not _sync_run_has_usable_content(row)
+                )
+            )
+
+        content_requires_full_history = covered_through is None
+        content_days = (
+            None
+            if content_requires_full_history
+            else _bounded_recovery_days(current, covered_through, safety_days)
+        )
+        unresolved = int(attachment_row["unresolved"] or 0)
+        earliest_attachment = attachment_row["earliest_message_at"]
+        earliest_attachment_at = (
+            int(earliest_attachment) if earliest_attachment is not None else None
+        )
+        attachment_requires_full_history = unresolved > 0 and earliest_attachment_at is None
+        attachment_days = (
+            _bounded_recovery_days(current, earliest_attachment_at, safety_days)
+            if unresolved > 0 and earliest_attachment_at is not None
+            else None
+        )
+
+        latest_attempt = None
+        if latest_global is not None:
+            latest_attempt = {
+                "id": int(latest_global["id"]),
+                "status": str(latest_global["status"]),
+                "stage": str(latest_global["stage"]),
+                "error_class": latest_global["error_class"],
+                "coverage_scope": str(latest_global["coverage_scope"]),
+                "started_at": int(latest_global["started_at"]),
+                "finished_at": (
+                    int(latest_global["finished_at"])
+                    if latest_global["finished_at"] is not None
+                    else None
+                ),
+            }
+
+        return {
+            "content": {
+                "requires_full_history": content_requires_full_history,
+                "covered_from": continuity["covered_from"],
+                "covered_through": covered_through,
+                "last_usable_run_id": last_usable_run_id,
+                "has_gap": continuity["has_gap"],
+                "discontinuous_run_ids": continuity["discontinuous_run_ids"],
+                "discontinuous_run_count": len(continuity["discontinuous_run_ids"]),
+                "incomplete_attempts_after_coverage": incomplete_after_coverage,
+                "recommended_days": content_days,
+            },
+            "attachments": {
+                "unresolved": unresolved,
+                "earliest_message_at": earliest_attachment_at,
+                "requires_full_history": attachment_requires_full_history,
+                "recommended_days": attachment_days,
+            },
+            "latest_attempt": latest_attempt,
+            "safety_days": int(safety_days),
+            "basis": "sync_runs_and_unresolved_attachments",
+        }
 
     def enqueue_event(
         self,
@@ -1726,7 +1945,10 @@ class MailDatabase:
                     SUM(CASE WHEN a.status IN ('downloaded', 'available', 'quarantined')
                              THEN 1 ELSE 0 END) AS downloaded,
                     SUM(CASE WHEN a.status='pending' THEN 1 ELSE 0 END) AS pending,
-                    SUM(CASE WHEN a.status='error' THEN 1 ELSE 0 END) AS failed
+                    SUM(CASE WHEN a.status='error' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN a.blob_id IS NULL
+                                  OR a.status NOT IN ('downloaded', 'available', 'quarantined')
+                             THEN 1 ELSE 0 END) AS unresolved
                 FROM attachments a JOIN messages m ON m.id=a.message_id
                 WHERE 1=1
                 """ + message_predicate,
@@ -1757,6 +1979,7 @@ class MailDatabase:
                     """,
                     (mailbox_id, mailbox_id, mailbox_id),
                 ).fetchone()
+        recovery = self.recovery_plan(mailbox_id)
         return {
             "schema_version": self.schema_version(),
             "mailboxes": mailboxes,
@@ -1767,14 +1990,119 @@ class MailDatabase:
             "downloaded_attachments": int(attachment_rows["downloaded"] or 0),
             "pending_attachments": int(attachment_rows["pending"] or 0),
             "failed_attachments": int(attachment_rows["failed"] or 0),
+            "unresolved_attachments": int(attachment_rows["unresolved"] or 0),
             "blobs": int(blob_row["count"] or 0),
             "blob_bytes": int(blob_row["bytes"] or 0),
             "latest_sync": self.latest_sync_run(mailbox_id),
+            "latest_attempt": recovery["latest_attempt"],
+            "recovery": recovery,
         }
 
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _operational_label(value: str | None, name: str) -> str:
+    normalized = str(value or "").strip()
+    if not normalized or len(normalized) > 80:
+        raise ValueError(f"{name} 必须是 1到80 个字符")
+    if not all(character.isalnum() or character in {"_", "-", "."} for character in normalized):
+        raise ValueError(f"{name} 只能包含字母、数字、下划线、连字符或点")
+    return normalized
+
+
+def continuous_mail_content_coverage(
+    runs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge usable all-folder intervals without crossing a known time gap.
+
+    ``covered_from`` is diagnostic only: older archive history may predate the
+    first surviving sync window.  A run with no ``window_start`` represents an
+    unbounded/full-history interval and can bridge any earlier gap.
+    """
+
+    intervals: list[tuple[int | None, int, int]] = []
+    discontinuous_ids: list[int] = []
+    for run in runs:
+        if not _sync_run_has_usable_content(run):
+            continue
+        run_id = _optional_int(run.get("id"))
+        window_end = _optional_int(run.get("window_end"))
+        if window_end is None:
+            window_end = _optional_int(run.get("finished_at"))
+        if run_id is None or window_end is None:
+            continue
+        window_start = _optional_int(run.get("window_start"))
+        if window_start is not None and window_start > window_end:
+            discontinuous_ids.append(run_id)
+            continue
+        intervals.append((window_start, window_end, run_id))
+
+    if not intervals:
+        return {
+            "covered_from": None,
+            "covered_through": None,
+            "last_usable_run_id": None,
+            "has_gap": bool(discontinuous_ids),
+            "discontinuous_run_ids": sorted(discontinuous_ids),
+        }
+
+    intervals.sort(
+        key=lambda item: (
+            0 if item[0] is None else 1,
+            item[0] if item[0] is not None else 0,
+            item[1],
+            item[2],
+        )
+    )
+    covered_from, covered_through, last_usable_run_id = intervals[0]
+    for window_start, window_end, run_id in intervals[1:]:
+        if window_start is None or window_start <= covered_through:
+            if window_start is None:
+                covered_from = None
+            if (window_end, run_id) > (covered_through, last_usable_run_id):
+                covered_through = window_end
+                last_usable_run_id = run_id
+            continue
+        discontinuous_ids.append(run_id)
+
+    result_ids = sorted(set(discontinuous_ids))
+    return {
+        "covered_from": covered_from,
+        "covered_through": covered_through,
+        "last_usable_run_id": last_usable_run_id,
+        "has_gap": bool(result_ids),
+        "discontinuous_run_ids": result_ids,
+    }
+
+
+def _sync_run_has_usable_content(run: Mapping[str, Any]) -> bool:
+    coverage_scope = str(run.get("coverage_scope") or "legacy_unknown").strip()
+    if coverage_scope != "all_folders":
+        if coverage_scope != "legacy_unknown" or str(run.get("trigger") or "") != "scheduled":
+            return False
+    status = str(run.get("status") or "").strip().lower()
+    if status == "success":
+        return True
+    if status != "partial":
+        return False
+    errors = [
+        line.strip()
+        for line in str(run.get("error") or "").splitlines()
+        if line.strip()
+    ]
+    return bool(errors) and all(
+        line.startswith("邮件 ") and " 的附件" in line
+        for line in errors
+    )
+
+
+def _bounded_recovery_days(now_ms: int, start_ms: int, safety_days: int) -> int:
+    day_ms = 24 * 60 * 60 * 1000
+    lag_ms = max(0, int(now_ms) - int(start_ms))
+    elapsed_days = (lag_ms + day_ms - 1) // day_ms
+    return max(1, int(elapsed_days) + int(safety_days))
 
 
 def _optional_int(value: Any) -> int | None:

@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from .config import DEFAULT_INSIGHTS_TIMEZONE, DEFAULT_VMLX_MODEL, ArchivePaths
+from .config import (
+    DEFAULT_INSIGHTS_MODEL,
+    DEFAULT_INSIGHTS_PROVIDER,
+    DEFAULT_INSIGHTS_STRUCTURED_OUTPUT_VERSION,
+    DEFAULT_INSIGHTS_TIMEZONE,
+    ArchivePaths,
+)
 from .backfill import load_backfill_state
 from .insights_sources import chunk_evidence, extract_daily_sources
 
@@ -51,11 +57,10 @@ class InsightsError(RuntimeError):
     pass
 
 
-# On dense days a Map/Reduce reply can exceed the configured token budget;
-# the truncated reply then fails JSON parsing and would deterministically
-# stall the day. Retry JSON-invalid replies once with a larger budget. This
-# is an execution detail and intentionally not part of the analysis identity,
-# so adopting it does not restart an in-flight backfill campaign.
+# On dense days a Map/Reduce reply can exceed the configured token budget, or
+# return no final content. Retry explicitly retryable JSON responses once with
+# a larger budget. Provider request-profile changes are separately versioned in
+# ``structured_output_version`` and therefore restart incompatible identities.
 _OUTPUT_TOKEN_RETRY_BUDGET = 16_384
 
 
@@ -66,9 +71,15 @@ def _chat_json_with_token_retry(
     max_tokens: int,
     temperature: float,
 ) -> dict[str, Any]:
+    from .vmlx import VMLXRetryableResponseError
+
     try:
         return client.chat_json(messages, max_tokens=max_tokens, temperature=temperature)
+    except VMLXRetryableResponseError:
+        pass
     except Exception as exc:
+        # Preserve the legacy vMLX invalid-JSON retry without broadening other
+        # transport or response failures into retries.
         if "JSON" not in str(exc):
             raise
     return client.chat_json(
@@ -82,7 +93,9 @@ def _chat_json_with_token_retry(
 class InsightsRunOptions:
     report_date: str
     timezone: str = DEFAULT_INSIGHTS_TIMEZONE
-    model: str = DEFAULT_VMLX_MODEL
+    provider: str = DEFAULT_INSIGHTS_PROVIDER
+    model: str = DEFAULT_INSIGHTS_MODEL
+    structured_output_version: str = DEFAULT_INSIGHTS_STRUCTURED_OUTPUT_VERSION
     max_chunk_chars: int = 24_000
     max_output_tokens: int = 4096
     dry_run: bool = False
@@ -126,9 +139,13 @@ def insights_run_identity(
             "date": options.report_date,
             "timezone": options.timezone,
             "snapshot": snapshot_hash,
+            "provider": options.provider,
             "model": options.model,
+            "structured_output_version": options.structured_output_version,
             "prompt": PROMPT_VERSION,
             "analysis_mode": options.analysis_mode,
+            "activate": options.activate,
+            "include_carryover": options.include_carryover,
             "max_chunk_chars": options.max_chunk_chars,
             "max_output_tokens": options.max_output_tokens,
             "projection_version": PROJECTION_VERSION,
@@ -144,6 +161,9 @@ def insights_run_identity(
 
 def insights_analysis_config(options: InsightsRunOptions) -> dict[str, Any]:
     return {
+        "provider": options.provider,
+        "model": options.model,
+        "structured_output_version": options.structured_output_version,
         "analysis_mode": options.analysis_mode,
         "activate": options.activate,
         "include_carryover": options.include_carryover,
@@ -175,13 +195,14 @@ def run_daily_insights(
         and (options.trigger == "scheduled" or options.analysis_mode == "historical_backfill")
     ):
         raise ValueError("会议证据已更新，历史日报只能由本人确认后刷新")
-    now_ms = now_ms or int(time.time() * 1000)
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     source = source or extract_daily_sources(
         archive_database,
         mail_database,
         options.report_date,
         options.timezone,
         meeting_database,
+        now_ms=now_ms,
     )
     evidence = list(source.get("evidence") or [])
     coverage = dict(source.get("coverage") or {})
@@ -201,6 +222,9 @@ def run_daily_insights(
         report_date=options.report_date,
         analysis_mode=options.analysis_mode,
         timezone=options.timezone,
+        provider=options.provider,
+        model=options.model,
+        structured_output_version=options.structured_output_version,
     )
     if options.include_carryover and not carryover_ready:
         coverage.setdefault("warnings", []).append(
@@ -396,7 +420,9 @@ def run_daily_insights(
                 "report_date": options.report_date,
                 "timezone": options.timezone,
                 "generated_at": now_ms,
+                "provider": options.provider,
                 "model": options.model,
+                "structured_output_version": options.structured_output_version,
                 "prompt_version": PROMPT_VERSION,
                 "analysis_mode": options.analysis_mode,
                 "coverage": coverage,
@@ -1331,6 +1357,9 @@ def _carryover_context(
     report_date: str,
     analysis_mode: str,
     timezone: str,
+    provider: str,
+    model: str,
+    structured_output_version: str,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
     if not include:
         return [], False, None
@@ -1340,6 +1369,28 @@ def _carryover_context(
         backfill = load_backfill_state(backfill_state_path)
     except ValueError:
         backfill = {"campaign_id": "invalid", "cumulative_ledger_complete": False}
+    expected_identity = {
+        "provider": provider,
+        "model": model,
+        "structured_output_version": structured_output_version,
+    }
+    if backfill and any(
+        backfill.get(key) != value for key, value in expected_identity.items()
+    ):
+        return (
+            [],
+            False,
+            _stable_hash(
+                {
+                    "state": "suppressed_for_backfill_identity_mismatch",
+                    "campaign_id": backfill.get("campaign_id"),
+                    "expected": expected_identity,
+                    "observed": {
+                        key: backfill.get(key) for key in expected_identity
+                    },
+                }
+            ),
+        )
     if backfill and not backfill.get("cumulative_ledger_complete"):
         return (
             [],

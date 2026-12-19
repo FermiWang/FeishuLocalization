@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time as time_module
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -10,6 +11,12 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from .config import (
+    DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS,
+    DEFAULT_INSIGHTS_SOURCE_MAX_AGE_SECONDS,
+)
+from .mail_database import continuous_mail_content_coverage
 
 
 DEFAULT_CHUNK_CHARACTERS = 12_000
@@ -49,6 +56,8 @@ def extract_daily_sources(
     day: date | str,
     timezone: str | ZoneInfo,
     meeting_database: Any | None = None,
+    *,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Read chat, mail, Wiki and optional detailed-meeting evidence for one day.
 
@@ -58,6 +67,7 @@ def extract_daily_sources(
     """
 
     window = calendar_day_window(day, timezone)
+    checked_at = int(now_ms if now_ms is not None else time_module.time() * 1000)
     warnings: list[str] = []
     evidence: list[dict[str, Any]] = []
     counts = {
@@ -74,6 +84,7 @@ def extract_daily_sources(
         "mail": None,
         "wiki": None,
     }
+    mail_continuity: dict[str, Any] | None = None
     readable = {"chat": False, "mail": False, "wiki": False}
 
     try:
@@ -103,6 +114,18 @@ def extract_daily_sources(
                 counts.update(mail_counts)
                 warnings.extend(mail_warnings)
                 latest_sync["mail"] = _latest_sync_row(mail, "sync_runs", "mail")
+                mail_continuity = continuous_mail_content_coverage(
+                    [
+                        dict(row)
+                        for row in mail.execute(
+                            """
+                            SELECT * FROM sync_runs
+                            WHERE finished_at IS NOT NULL
+                            ORDER BY id
+                            """
+                        ).fetchall()
+                    ]
+                )
                 readable["mail"] = True
         except (OSError, sqlite3.Error) as exc:
             warnings.append(f"邮件档案不可读：{type(exc).__name__}: {exc}")
@@ -138,30 +161,104 @@ def extract_daily_sources(
             warnings.append(f"会议记录档案不可读：{type(exc).__name__}: {exc}")
 
     blocking_issues: list[str] = []
+    freshness: dict[str, dict[str, Any]] = {}
     for lane, state in latest_sync.items():
         if not readable[lane]:
             blocking_issues.append(f"{lane} 源档案不可读")
+            freshness[lane] = {"fresh": False, "reason": "source_unreadable"}
             continue
         if state is None:
             warnings.append(f"{lane} 尚无同步记录")
             blocking_issues.append(f"{lane} 尚无成功同步记录")
+            freshness[lane] = {"fresh": False, "reason": "sync_record_missing"}
             continue
         status = str(state.get("status") or "unknown").lower()
-        if status not in {"success", "succeeded", "completed", "ok"}:
-            if (
-                status == "partial"
-                and lane == "mail"
-                and _mail_partial_is_metadata_complete(state)
-            ):
+        status_acceptable = status in {"success", "succeeded", "completed", "ok"}
+        coverage_acceptable = True
+        if lane == "mail":
+            coverage_scope = str(
+                state.get("coverage_scope") or "legacy_unknown"
+            ).strip()
+            coverage_acceptable = coverage_scope == "all_folders" or (
+                coverage_scope == "legacy_unknown"
+                and str(state.get("trigger") or "").strip() == "scheduled"
+            )
+            if not coverage_acceptable:
                 warnings.append(
-                    "mail 最近同步仅附件因磁盘容量阈值未下载；"
-                    "每日洞察所需的邮件正文和附件元数据已同步"
+                    f"mail 最近同步范围为 {coverage_scope}，未覆盖全部文件夹"
                 )
-                continue
+                blocking_issues.append("mail 最近同步范围不完整")
+            continuity_frontier = (
+                mail_continuity.get("covered_through")
+                if mail_continuity is not None
+                else None
+            )
+            if (
+                mail_continuity is not None
+                and mail_continuity.get("has_gap") is True
+                and (
+                    continuity_frontier is None
+                    or int(window["end_ms"]) > int(continuity_frontier)
+                )
+            ):
+                coverage_acceptable = False
+                warnings.append("mail 同步时间范围存在未桥接缺口")
+                blocking_issues.append("mail 同步时间范围存在未桥接缺口")
+        elif lane == "wiki":
+            try:
+                requested_spaces = json.loads(
+                    str(state.get("requested_space_ids_json") or "[]")
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                requested_spaces = None
+            coverage_acceptable = requested_spaces == []
+            if not coverage_acceptable:
+                warnings.append("知识库最近同步仅覆盖指定空间")
+                blocking_issues.append("wiki 最近同步范围不完整")
+        if (
+            status == "partial"
+            and lane == "mail"
+            and coverage_acceptable
+            and _mail_partial_is_metadata_complete(state)
+        ):
+            status_acceptable = True
+            warnings.append(
+                "mail 最近同步仅附件因磁盘容量阈值未下载；"
+                "每日洞察所需的邮件正文和附件元数据已同步"
+            )
+        elif not status_acceptable:
             warnings.append(f"{lane} 最近同步状态为 {status}")
             blocking_issues.append(f"{lane} 最近同步未成功")
-        if state.get("finished_at") is None:
+        finished_at = _timestamp_ms(state.get("finished_at"))
+        if finished_at is None:
             blocking_issues.append(f"{lane} 最近同步尚未结束")
+            freshness[lane] = {
+                "fresh": False,
+                "reason": "sync_unfinished",
+                "checked_at": checked_at,
+            }
+            continue
+        max_age_seconds = (
+            DEFAULT_INSIGHTS_MEETING_MAX_AGE_SECONDS
+            if lane == "meeting"
+            else DEFAULT_INSIGHTS_SOURCE_MAX_AGE_SECONDS
+        )
+        age_seconds = max(0, (checked_at - finished_at) // 1000)
+        is_fresh = age_seconds < max_age_seconds
+        freshness[lane] = {
+            "fresh": is_fresh,
+            "reason": None if is_fresh else "sync_too_old",
+            "finished_at": finished_at,
+            "checked_at": checked_at,
+            "age_seconds": age_seconds,
+            "max_age_seconds": max_age_seconds,
+        }
+        if status_acceptable and coverage_acceptable and not is_fresh:
+            warnings.append(
+                f"{lane} 最近完成同步距今 {age_seconds} 秒，"
+                f"超过洞察新鲜度上限 {max_age_seconds} 秒"
+            )
+            blocking_issues.append(f"{lane} 最近同步已过期")
 
     evidence.sort(key=_evidence_sort_key)
     return {
@@ -172,6 +269,7 @@ def extract_daily_sources(
             "window": window,
             "counts": counts,
             "latest_sync": latest_sync,
+            "freshness": freshness,
             "warnings": _stable_unique(warnings),
             "complete": not blocking_issues,
             "blocking_issues": _stable_unique(blocking_issues),
@@ -888,17 +986,9 @@ def _extract_wiki(
 
 
 def _latest_chat_sync(connection: sqlite3.Connection) -> dict[str, Any] | None:
-    candidates = [
-        value
-        for value in (
-            _latest_sync_row(connection, "sync_jobs", "chat_job"),
-            _latest_sync_row(connection, "sync_runs", "chat_run"),
-        )
-        if value is not None
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda value: (int(value.get("started_at") or 0), int(value.get("id") or 0)))
+    # sync_jobs is the full scheduled chat lane. A newer manual sync_run may
+    # cover only selected chat IDs and must not replace the full-lane watermark.
+    return _latest_sync_row(connection, "sync_jobs", "chat_job")
 
 
 def _latest_sync_row(
@@ -920,6 +1010,7 @@ def _latest_sync_row(
         "window_start",
         "window_end",
         "requested_days",
+        "requested_space_ids_json",
         "status",
         "error",
         "conversations_discovered",
@@ -941,8 +1032,17 @@ def _latest_sync_row(
         "assets_skipped",
         "bytes_downloaded",
         "events_processed",
+        "stage",
+        "error_class",
+        "coverage_scope",
     }
     result = {key: row[key] for key in row.keys() if key in allowed}
+    if record_type == "mail":
+        result["coverage_scope"] = str(
+            result.get("coverage_scope") or "legacy_unknown"
+        )
+        result.setdefault("stage", None)
+        result.setdefault("error_class", None)
     result["record_type"] = record_type
     return result
 

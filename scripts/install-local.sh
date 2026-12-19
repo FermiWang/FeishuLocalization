@@ -22,6 +22,11 @@ INSIGHTS_BACKFILL_PLIST_PATH="$HOME/Library/LaunchAgents/$INSIGHTS_BACKFILL_LABE
 PYTHON_BIN=$(command -v python3)
 INSIGHTS_BACKFILL_INTERVAL_SECONDS=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_INSIGHTS_BACKFILL_INTERVAL_SECONDS; print(DEFAULT_INSIGHTS_BACKFILL_INTERVAL_SECONDS)')
 INSIGHTS_TIMEZONE=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_INSIGHTS_TIMEZONE; print(DEFAULT_INSIGHTS_TIMEZONE)')
+INSIGHTS_PROVIDER=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_INSIGHTS_PROVIDER; print(DEFAULT_INSIGHTS_PROVIDER)')
+INSIGHTS_MODEL=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_INSIGHTS_MODEL; print(DEFAULT_INSIGHTS_MODEL)')
+INSIGHTS_DAILY_LOCAL_PORT=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_QWEN214_DAILY_LOCAL_PORT; print(DEFAULT_QWEN214_DAILY_LOCAL_PORT)')
+INSIGHTS_BACKFILL_LOCAL_PORT=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_QWEN214_BACKFILL_LOCAL_PORT; print(DEFAULT_QWEN214_BACKFILL_LOCAL_PORT)')
+INSIGHTS_MIN_IDLE_SECONDS=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS; print(DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS)')
 MEETING_SYNC_INTERVAL_SECONDS=$(PYTHONPATH="$PROJECT_ROOT/src" "$PYTHON_BIN" -c 'from feishu_archive.config import DEFAULT_MEETING_RECORDS_SYNC_INTERVAL_SECONDS; print(DEFAULT_MEETING_RECORDS_SYNC_INTERVAL_SECONDS)')
 USER_DOMAIN="gui/$(id -u)"
 INSTALL_INSIGHTS=""
@@ -242,6 +247,12 @@ fi
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:5 string 127.0.0.1" "$TEMP_SERVICE_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:6 string --port" "$TEMP_SERVICE_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:7 string 8765" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:8 string --insights-provider" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:9 string $INSIGHTS_PROVIDER" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:10 string --insights-model" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:11 string $INSIGHTS_MODEL" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:12 string --insights-local-port" "$TEMP_SERVICE_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:13 string $INSIGHTS_DAILY_LOCAL_PORT" "$TEMP_SERVICE_PLIST"
 /usr/libexec/PlistBuddy -c "Add :WorkingDirectory string $RUNTIME_DIR" "$TEMP_SERVICE_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$TEMP_SERVICE_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:PATH string $(dirname "$PYTHON_BIN"):/usr/local/bin:/usr/bin:/bin" "$TEMP_SERVICE_PLIST"
@@ -343,6 +354,14 @@ if [ "$INSTALL_INSIGHTS" -eq 1 ]; then
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:4 string --scheduled" "$TEMP_INSIGHTS_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:5 string --timezone" "$TEMP_INSIGHTS_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:6 string $INSIGHTS_TIMEZONE" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:7 string --provider" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:8 string $INSIGHTS_PROVIDER" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:9 string --model" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:10 string $INSIGHTS_MODEL" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:11 string --local-port" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:12 string $INSIGHTS_DAILY_LOCAL_PORT" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:13 string --minimum-idle-seconds" "$TEMP_INSIGHTS_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:14 string $INSIGHTS_MIN_IDLE_SECONDS" "$TEMP_INSIGHTS_PLIST"
 /usr/libexec/PlistBuddy -c "Add :WorkingDirectory string $RUNTIME_DIR" "$TEMP_INSIGHTS_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$TEMP_INSIGHTS_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:PATH string $(dirname "$PYTHON_BIN"):/usr/local/bin:/usr/bin:/bin" "$TEMP_INSIGHTS_PLIST"
@@ -372,6 +391,14 @@ if [ "$INSTALL_INSIGHTS" -eq 1 ]; then
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:4 string --loop" "$TEMP_INSIGHTS_BACKFILL_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:5 string --timezone" "$TEMP_INSIGHTS_BACKFILL_PLIST"
 /usr/libexec/PlistBuddy -c "Add :ProgramArguments:6 string $INSIGHTS_TIMEZONE" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:7 string --provider" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:8 string $INSIGHTS_PROVIDER" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:9 string --model" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:10 string $INSIGHTS_MODEL" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:11 string --local-port" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:12 string $INSIGHTS_BACKFILL_LOCAL_PORT" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:13 string --minimum-idle-seconds" "$TEMP_INSIGHTS_BACKFILL_PLIST"
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:14 string $INSIGHTS_MIN_IDLE_SECONDS" "$TEMP_INSIGHTS_BACKFILL_PLIST"
 /usr/libexec/PlistBuddy -c "Add :WorkingDirectory string $RUNTIME_DIR" "$TEMP_INSIGHTS_BACKFILL_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$TEMP_INSIGHTS_BACKFILL_PLIST"
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:PATH string $(dirname "$PYTHON_BIN"):/usr/local/bin:/usr/bin:/bin" "$TEMP_INSIGHTS_BACKFILL_PLIST"
@@ -453,7 +480,8 @@ while [ "$ATTEMPT" -lt 20 ]; do
     echo "会议记录同步：${MEETING_SYNC_LABEL}（每 ${MEETING_SYNC_INTERVAL_SECONDS} 秒增量拉取一次）"
     if [ "$INSTALL_INSIGHTS" -eq 1 ]; then
       echo "每日洞察：${INSIGHTS_LABEL}（${INSIGHTS_TIMEZONE} 每天 04:30，失败时 05:00/05:30 断点重试）"
-      echo "历史洞察回填：${INSIGHTS_BACKFILL_LABEL}（常驻；vMLX 引擎空闲时从最早日期向最近日期连续回填，繁忙时轮询等待）"
+      echo "洞察模型：${INSIGHTS_PROVIDER}/${INSIGHTS_MODEL}（daily=${INSIGHTS_DAILY_LOCAL_PORT}, backfill=${INSIGHTS_BACKFILL_LOCAL_PORT}）"
+      echo "历史洞察回填：${INSIGHTS_BACKFILL_LABEL}（常驻；${INSIGHTS_PROVIDER} 空闲门禁通过后正序回填）"
     else
       echo "每日洞察与历史回填：未安装；验证模型和数据边界后使用 --with-insights 启用。"
     fi

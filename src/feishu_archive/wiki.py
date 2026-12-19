@@ -57,6 +57,8 @@ SUPPORTED_METADATA_ONLY_TYPES = {
     "file",
 }
 WIKI_RENDER_VERSION = "4"
+WIKI_ASSET_TOTAL_CAPACITY_ERROR = "知识库附件总容量已达到上限"
+WIKI_ASSET_SINGLE_SIZE_ERROR = "单个知识库附件超过 100 MB 上限"
 
 
 @dataclass
@@ -206,12 +208,16 @@ class WikiSyncer:
         obj_type = str(node.get("obj_type") or "unknown").lower()
         source_edit_time = _optional_int(node.get("obj_edit_time"))
         existing = self.database.get_wiki_document(obj_token)
-        if not force and _is_current(existing, source_edit_time):
+        if (
+            not force
+            and _is_current(existing, source_edit_time)
+            and self._wiki_assets_current(obj_token, obj_type)
+        ):
             return False
         if obj_type in DOCX_TYPES:
-            return self._sync_docx(node, counts)
+            return self._sync_docx(node, counts, retry_permanent_assets=force)
         if obj_type == "file":
-            return self._sync_file(node, counts)
+            return self._sync_file(node, counts, retry_permanent_assets=force)
         status = "metadata_only"
         note = f"{obj_type} 当前保存目录元数据；正文离线化将在后续适配"
         if obj_type not in SUPPORTED_METADATA_ONLY_TYPES:
@@ -234,7 +240,67 @@ class WikiSyncer:
             }
         )
 
-    def _sync_docx(self, node: dict[str, Any], counts: WikiSyncCounts) -> bool:
+    def _wiki_assets_current(self, obj_token: str, obj_type: str) -> bool:
+        """Return whether a source-current document has no recoverable asset gap.
+
+        A proven per-file size skip is terminal while the same limit applies.
+        A total-capacity skip is retried after space becomes available.
+        Transport errors, pending rows, missing file rows, and downloaded rows
+        whose local file disappeared are retried normally.
+        """
+
+        if obj_type not in DOCX_TYPES and obj_type != "file":
+            return True
+        assets = self.database.list_wiki_assets(obj_token)
+        if obj_type == "file":
+            assets = [
+                asset
+                for asset in assets
+                if str(asset.get("asset_type") or "") == "file"
+                and str(asset.get("file_token") or "") == obj_token
+            ]
+            if not assets:
+                return False
+        for asset in assets:
+            if self._wiki_asset_skip_is_current(asset):
+                continue
+            if asset.get("status") != "downloaded":
+                return False
+            if not self._wiki_asset_local_file_exists(asset):
+                return False
+        return True
+
+    def _wiki_asset_skip_is_current(self, asset: dict[str, Any]) -> bool:
+        if asset.get("status") != "skipped":
+            return False
+        error = str(asset.get("error") or "")
+        if error == WIKI_ASSET_SINGLE_SIZE_ERROR:
+            byte_size = _optional_int(asset.get("byte_size"))
+            return byte_size is not None and byte_size > self.max_single_asset_bytes
+        if error == WIKI_ASSET_TOTAL_CAPACITY_ERROR:
+            return self.database.wiki_asset_bytes() >= self.max_asset_bytes
+        return False
+
+    def _wiki_asset_local_file_exists(self, asset: dict[str, Any]) -> bool:
+        try:
+            local_path = resolve_archive_resource_path(
+                self.paths.root,
+                str(asset.get("local_path") or ""),
+                legacy_anchor=("knowledge", "assets"),
+            )
+            return local_path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            # A malformed or stale stored path is an incomplete asset, not a
+            # reason to abort traversal of the containing wiki space.
+            return False
+
+    def _sync_docx(
+        self,
+        node: dict[str, Any],
+        counts: WikiSyncCounts,
+        *,
+        retry_permanent_assets: bool = False,
+    ) -> bool:
         obj_token = str(node["obj_token"])
         metadata = self.client.get_docx_document(obj_token)
         blocks: list[dict[str, Any]] = []
@@ -281,6 +347,7 @@ class WikiSyncer:
                 block_id=asset.get("block_id"),
                 filename=asset.get("filename"),
                 opener=self.client.open_drive_media,
+                retry_permanent_skip=retry_permanent_assets,
             )
             asset_ids[key] = asset_id
             if downloaded:
@@ -323,7 +390,13 @@ class WikiSyncer:
         self.database.replace_wiki_blocks(obj_token, normalized_blocks)
         return changed
 
-    def _sync_file(self, node: dict[str, Any], counts: WikiSyncCounts) -> bool:
+    def _sync_file(
+        self,
+        node: dict[str, Any],
+        counts: WikiSyncCounts,
+        *,
+        retry_permanent_assets: bool = False,
+    ) -> bool:
         obj_token = str(node["obj_token"])
         title = str(node.get("title") or obj_token)
         source_edit_time = _optional_int(node.get("obj_edit_time"))
@@ -348,6 +421,7 @@ class WikiSyncer:
             asset_type="file",
             filename=title,
             opener=self.client.open_drive_file,
+            retry_permanent_skip=retry_permanent_assets,
         )
         if downloaded:
             counts.assets_downloaded += 1
@@ -443,6 +517,7 @@ class WikiSyncer:
         opener: Callable[[str], Any],
         block_id: str | None = None,
         filename: str | None = None,
+        retry_permanent_skip: bool = False,
     ) -> tuple[int, bool]:
         asset_id = self.database.ensure_wiki_asset(
             obj_token,
@@ -452,22 +527,22 @@ class WikiSyncer:
             filename=filename,
         )
         existing = self.database.get_wiki_asset(asset_id) or {}
-        local_path = resolve_archive_resource_path(
-            self.paths.root,
-            str(existing.get("local_path") or ""),
-            legacy_anchor=("knowledge", "assets"),
-        )
-        if existing.get("status") == "downloaded" and local_path.is_file():
+        if existing.get("status") == "downloaded" and self._wiki_asset_local_file_exists(
+            existing
+        ):
+            return asset_id, False
+        if not retry_permanent_skip and self._wiki_asset_skip_is_current(existing):
             return asset_id, False
         if self.database.wiki_asset_bytes() >= self.max_asset_bytes:
             self.database.update_wiki_asset(
                 asset_id,
                 status="skipped",
-                error="知识库附件总容量已达到上限",
+                error=WIKI_ASSET_TOTAL_CAPACITY_ERROR,
             )
             return asset_id, False
         response = None
         temp_path: Path | None = None
+        written = 0
         try:
             response = opener(file_token)
             content_length = _optional_int(response.headers.get("Content-Length"))
@@ -476,13 +551,12 @@ class WikiSyncer:
                     asset_id,
                     byte_size=content_length,
                     status="skipped",
-                    error="单个知识库附件超过 100 MB 上限",
+                    error=WIKI_ASSET_SINGLE_SIZE_ERROR,
                 )
                 return asset_id, False
             response_filename = _response_filename(response.headers) or filename
             mime_type = str(response.headers.get("Content-Type") or "").split(";", 1)[0]
             digest = hashlib.sha256()
-            written = 0
             with tempfile.NamedTemporaryFile(
                 prefix="wiki-asset-",
                 dir=self.paths.knowledge_assets,
@@ -495,9 +569,9 @@ class WikiSyncer:
                         break
                     written += len(chunk)
                     if written > self.max_single_asset_bytes:
-                        raise AssetTooLargeError("单个知识库附件超过 100 MB 上限")
+                        raise AssetTooLargeError(WIKI_ASSET_SINGLE_SIZE_ERROR)
                     if self.database.wiki_asset_bytes() + written > self.max_asset_bytes:
-                        raise AssetTooLargeError("知识库附件总容量已达到上限")
+                        raise AssetTooLargeError(WIKI_ASSET_TOTAL_CAPACITY_ERROR)
                     digest.update(chunk)
                     handle.write(chunk)
             sha256 = digest.hexdigest()
@@ -524,7 +598,10 @@ class WikiSyncer:
         except AssetTooLargeError as exc:
             if temp_path:
                 temp_path.unlink(missing_ok=True)
-            self.database.update_wiki_asset(asset_id, status="skipped", error=str(exc))
+            values: dict[str, Any] = {"status": "skipped", "error": str(exc)}
+            if str(exc) == WIKI_ASSET_SINGLE_SIZE_ERROR and written:
+                values["byte_size"] = written
+            self.database.update_wiki_asset(asset_id, **values)
             return asset_id, False
         except Exception as exc:
             if temp_path:

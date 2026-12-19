@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.parse
 import webbrowser
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +33,8 @@ from .automation import (
     run_wiki_sync_cycle,
 )
 from .config import (
+    DEFAULT_INSIGHTS_PROVIDER,
+    DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS,
     DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS,
     DEFAULT_INSIGHTS_BACKFILL_END_HOUR,
     DEFAULT_INSIGHTS_BACKFILL_LOCAL_PORT,
@@ -46,6 +49,12 @@ from .config import (
     DEFAULT_INSIGHTS_SYNC_HOUR,
     DEFAULT_INSIGHTS_SYNC_MINUTE,
     DEFAULT_INSIGHTS_TIMEZONE,
+    DEFAULT_QWEN214_BACKFILL_LOCAL_PORT,
+    DEFAULT_QWEN214_DAILY_LOCAL_PORT,
+    DEFAULT_QWEN214_MODEL,
+    DEFAULT_QWEN214_REMOTE_HOST,
+    DEFAULT_QWEN214_REMOTE_PORT,
+    DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
     DEFAULT_INCREMENTAL_DAYS,
     DEFAULT_MAIL_INITIAL_DAYS,
     DEFAULT_MAIL_MAX_PAGES,
@@ -69,8 +78,12 @@ from .config import (
     DEFAULT_VMLX_LOCAL_PORT,
     DEFAULT_VMLX_MODEL,
     DEFAULT_VMLX_REMOTE_PORT,
+    DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION,
     DEFAULT_VMLX_USER,
     DEFAULT_SCOPES,
+    INSIGHTS_PROVIDERS,
+    INSIGHTS_PROVIDER_QWEN214,
+    INSIGHTS_PROVIDER_VMLX179,
     MAIL_SCOPES,
     MAIL_TOKEN_NAMESPACE,
     ArchivePaths,
@@ -118,12 +131,108 @@ from .reader_auth import (
     enable_permanent_unlock,
 )
 from .sync import ArchiveSyncer
-from .vmlx import VMLXResponseError
+from .vmlx import VMLXError, VMLXResponseError
 from .web import is_literal_loopback_host, is_loopback_host, serve
 from .wiki import WikiSyncer
 
 
 VMLX_BEARER_ACCOUNT = "vmlx:api_bearer_token"
+
+
+class _StoreOnceAction(argparse.Action):
+    """Reject ambiguous repeated route or model options instead of last-one-wins."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        seen = set(getattr(namespace, "_single_use_options", ()))
+        if self.dest in seen:
+            parser.error(f"{option_string or self.dest} 不能重复指定")
+        seen.add(self.dest)
+        setattr(namespace, "_single_use_options", seen)
+        setattr(namespace, self.dest, values)
+
+
+def _resolve_insights_provider(
+    *,
+    provider: str | None,
+    model: str | None,
+    local_port: int | None,
+    remote_port: int | None,
+    lane: str,
+) -> dict[str, Any]:
+    provider_id = str(provider or DEFAULT_INSIGHTS_PROVIDER)
+    if lane not in {"daily", "backfill"}:
+        raise ValueError("未知洞察执行车道")
+    if provider_id == INSIGHTS_PROVIDER_QWEN214:
+        if model not in {None, "", DEFAULT_QWEN214_MODEL}:
+            raise ValueError(f"Qwen214 仅允许精确模型 {DEFAULT_QWEN214_MODEL}")
+        if remote_port is not None:
+            raise ValueError("Qwen214 的 214:8007 转发目标固定，不能通过 --remote-port 覆盖")
+        resolved_local = (
+            local_port
+            if local_port is not None
+            else (
+                DEFAULT_QWEN214_BACKFILL_LOCAL_PORT
+                if lane == "backfill"
+                else DEFAULT_QWEN214_DAILY_LOCAL_PORT
+            )
+        )
+        return {
+            "provider": provider_id,
+            "model": DEFAULT_QWEN214_MODEL,
+            "structured_output_version": DEFAULT_QWEN214_STRUCTURED_OUTPUT_VERSION,
+            "local_port": resolved_local,
+            "remote_host": DEFAULT_QWEN214_REMOTE_HOST,
+            "remote_port": DEFAULT_QWEN214_REMOTE_PORT,
+        }
+    if provider_id == INSIGHTS_PROVIDER_VMLX179:
+        resolved_remote = (
+            remote_port if remote_port is not None else DEFAULT_VMLX_REMOTE_PORT
+        )
+        if lane == "backfill" and resolved_remote != DEFAULT_VMLX_REMOTE_PORT:
+            raise ValueError("vMLX 历史回填只允许直连 11435")
+        if resolved_remote not in {8067, DEFAULT_VMLX_REMOTE_PORT}:
+            raise ValueError("vMLX 远端端口只允许 8067 或 11435")
+        return {
+            "provider": provider_id,
+            "model": str(model or DEFAULT_VMLX_MODEL),
+            "structured_output_version": DEFAULT_VMLX_STRUCTURED_OUTPUT_VERSION,
+            "local_port": (
+                local_port
+                if local_port is not None
+                else (
+                    DEFAULT_INSIGHTS_BACKFILL_LOCAL_PORT
+                    if lane == "backfill"
+                    else DEFAULT_VMLX_LOCAL_PORT
+                )
+            ),
+            "remote_host": "127.0.0.1",
+            "remote_port": resolved_remote,
+        }
+    raise ValueError(f"不支持的洞察 provider：{provider_id}")
+
+
+def _apply_insights_provider_args(args: argparse.Namespace, *, lane: str) -> None:
+    provider = str(getattr(args, "provider", None) or DEFAULT_INSIGHTS_PROVIDER)
+    if provider == INSIGHTS_PROVIDER_QWEN214:
+        if getattr(args, "host", None) != DEFAULT_VMLX_HOST:
+            raise ValueError(f"Qwen214 SSH 主机固定为 {DEFAULT_VMLX_HOST}")
+        if getattr(args, "user", None) != DEFAULT_VMLX_USER:
+            raise ValueError(f"Qwen214 SSH 用户固定为 {DEFAULT_VMLX_USER}")
+    resolved = _resolve_insights_provider(
+        provider=provider,
+        model=getattr(args, "model", None),
+        local_port=getattr(args, "local_port", None),
+        remote_port=getattr(args, "remote_port", None),
+        lane=lane,
+    )
+    for key, value in resolved.items():
+        setattr(args, key, value)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -322,16 +431,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     insights_run.add_argument("--date", dest="report_date", help="YYYY-MM-DD；默认昨日")
     insights_run.add_argument("--timezone", default=DEFAULT_INSIGHTS_TIMEZONE)
-    insights_run.add_argument("--host", default=DEFAULT_VMLX_HOST)
-    insights_run.add_argument("--user", default=DEFAULT_VMLX_USER)
+    insights_run.add_argument(
+        "--provider",
+        choices=INSIGHTS_PROVIDERS,
+        default=DEFAULT_INSIGHTS_PROVIDER,
+        action=_StoreOnceAction,
+    )
+    insights_run.add_argument(
+        "--host", default=DEFAULT_VMLX_HOST, action=_StoreOnceAction
+    )
+    insights_run.add_argument(
+        "--user", default=DEFAULT_VMLX_USER, action=_StoreOnceAction
+    )
     insights_run.add_argument(
         "--identity-file",
         default=DEFAULT_VMLX_IDENTITY_FILE,
+        action=_StoreOnceAction,
         help="SSH 私钥路径；未指定时只尝试 OpenSSH 默认身份文件",
     )
-    insights_run.add_argument("--model", default=DEFAULT_VMLX_MODEL)
-    insights_run.add_argument("--local-port", type=int, default=DEFAULT_VMLX_LOCAL_PORT)
-    insights_run.add_argument("--remote-port", type=int, choices=(8067, 11435), default=DEFAULT_VMLX_REMOTE_PORT)
+    insights_run.add_argument("--model", default=None, action=_StoreOnceAction)
+    insights_run.add_argument(
+        "--max-chunk-chars",
+        type=int,
+        default=None,
+        help="单次人工刷新覆盖默认的 Map 分片字符上限；不影响定时与回填车道的分析 identity",
+    )
+    insights_run.add_argument(
+        "--local-port", type=int, default=None, action=_StoreOnceAction
+    )
+    insights_run.add_argument(
+        "--remote-port",
+        type=int,
+        choices=(8067, 11435),
+        default=None,
+        action=_StoreOnceAction,
+    )
+    insights_run.add_argument(
+        "--minimum-idle-seconds",
+        type=int,
+        default=DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS,
+        help="Qwen214 每次提交前要求活动计数器连续稳定的秒数",
+    )
+    insights_run.add_argument(
+        "--no-activate",
+        action="store_true",
+        help="生成并保存日报，但不替换首页当前激活日报",
+    )
     insights_run.add_argument(
         "--no-model",
         action="store_true",
@@ -346,22 +491,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     insights_backfill = subparsers.add_parser(
         "insights-backfill-step",
-        help="按 vMLX 空闲负荷从最早日期向最近日期自动回填一步",
+        help="按所选模型服务的空闲负荷从最早日期向最近日期自动回填一步",
     )
     insights_backfill.add_argument("--timezone", default=DEFAULT_INSIGHTS_TIMEZONE)
-    insights_backfill.add_argument("--host", default=DEFAULT_VMLX_HOST)
-    insights_backfill.add_argument("--user", default=DEFAULT_VMLX_USER)
+    insights_backfill.add_argument(
+        "--provider",
+        choices=INSIGHTS_PROVIDERS,
+        default=DEFAULT_INSIGHTS_PROVIDER,
+        action=_StoreOnceAction,
+    )
+    insights_backfill.add_argument(
+        "--host", default=DEFAULT_VMLX_HOST, action=_StoreOnceAction
+    )
+    insights_backfill.add_argument(
+        "--user", default=DEFAULT_VMLX_USER, action=_StoreOnceAction
+    )
     insights_backfill.add_argument(
         "--identity-file",
         default=DEFAULT_VMLX_IDENTITY_FILE,
+        action=_StoreOnceAction,
         help="SSH 私钥路径；未指定时只尝试 OpenSSH 默认身份文件",
     )
-    insights_backfill.add_argument("--model", default=DEFAULT_VMLX_MODEL)
+    insights_backfill.add_argument("--model", default=None, action=_StoreOnceAction)
     insights_backfill.add_argument(
-        "--local-port", type=int, default=DEFAULT_INSIGHTS_BACKFILL_LOCAL_PORT
+        "--local-port", type=int, default=None, action=_StoreOnceAction
     )
     insights_backfill.add_argument(
-        "--remote-port", type=int, choices=(11435,), default=DEFAULT_VMLX_REMOTE_PORT
+        "--remote-port",
+        type=int,
+        choices=(11435,),
+        default=None,
+        action=_StoreOnceAction,
     )
     insights_backfill.add_argument(
         "--minimum-idle-seconds",
@@ -388,8 +548,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--loop",
         action="store_true",
         help=(
-            "常驻循环：只要 vMLX 引擎空闲就连续执行回填步骤，"
-            "引擎繁忙或无任务时按内置间隔轮询等待"
+            "常驻循环：只要所选模型服务空闲就连续执行回填步骤，"
+            "服务繁忙或无任务时按内置间隔轮询等待"
         ),
     )
 
@@ -410,6 +570,16 @@ def build_parser() -> argparse.ArgumentParser:
     reader = subparsers.add_parser("serve", help="启动仅本机可访问的离线阅读器")
     reader.add_argument("--host", default="127.0.0.1")
     reader.add_argument("--port", type=int, default=DEFAULT_READER_PORT)
+    reader.add_argument(
+        "--insights-provider",
+        choices=INSIGHTS_PROVIDERS,
+        default=DEFAULT_INSIGHTS_PROVIDER,
+        action=_StoreOnceAction,
+    )
+    reader.add_argument("--insights-model", default=None, action=_StoreOnceAction)
+    reader.add_argument(
+        "--insights-local-port", type=int, default=None, action=_StoreOnceAction
+    )
 
     subparsers.add_parser("doctor", help="检查 FileVault、磁盘、数据库和授权状态")
     return parser
@@ -641,6 +811,7 @@ def main(argv: list[str] | None = None) -> None:
             assert mail_database is not None
             max_mail_bytes = int(args.max_mail_gib * 1024**3)
             max_attachment_bytes = int(args.max_attachment_mib * 1024**2)
+            sync_days = args.days
             if max_mail_bytes < 0:
                 parser.error("--max-mail-gib 不能小于 0")
             if max_attachment_bytes < 0:
@@ -650,13 +821,25 @@ def main(argv: list[str] | None = None) -> None:
                 if not ready:
                     print(f"邮箱计划同步已安全跳过：{detail}")
                     return
+                recovery = mail_database.recovery_plan()
+                content_recovery = recovery.get("content") or {}
+                if content_recovery.get("requires_full_history") is True:
+                    sync_days = None
+                else:
+                    recommended_days = content_recovery.get("recommended_days")
+                    if (
+                        isinstance(recommended_days, int)
+                        and not isinstance(recommended_days, bool)
+                        and recommended_days > 0
+                    ):
+                        sync_days = max(int(sync_days or 0), recommended_days)
             try:
                 result = run_mail_sync_cycle(
                     mail_database,
                     paths,
                     _mail_provider,
                     trigger="scheduled" if args.command == "mail-scheduled-sync" else "manual",
-                    days=args.days,
+                    days=sync_days,
                     folders=args.folder if args.command == "mail-sync" else None,
                     skip_attachments=(
                         args.skip_attachments if args.command == "mail-sync" else False
@@ -790,6 +973,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == "insights-backfill-step":
             assert database is not None
             assert mail_database is not None
+            _apply_insights_provider_args(args, lane="backfill")
             if args.loop:
                 _run_insights_backfill_loop(
                     args,
@@ -807,6 +991,7 @@ def main(argv: list[str] | None = None) -> None:
                     meeting_database=meeting_database,
                 )
         elif args.command == "insights-run":
+            _apply_insights_provider_args(args, lane="daily")
             if not paths.database.is_file():
                 raise ValueError(f"聊天与知识库档案不存在：{paths.database}")
             database = ArchiveDatabase(paths.database)
@@ -853,7 +1038,7 @@ def main(argv: list[str] | None = None) -> None:
                         separators=(",", ":"),
                     )
                 )
-                return
+                raise SystemExit(75)
             lock = None
             if not args.dry_run:
                 lock_deadline = time.monotonic() + (5400 if args.scheduled else 0)
@@ -877,52 +1062,19 @@ def main(argv: list[str] | None = None) -> None:
                         time.sleep(15.0)
             try:
                 client = None
-                tunnel = None
+                provider_session: _InsightsProviderSession | None = None
                 model_unavailable_reason = None
                 if not args.no_model:
-                    from .vmlx import Tunnel, VMLXClient, VMLXError
-
                     try:
-                        bearer = None
-                        if args.remote_port == 8067:
-                            bearer = (KeychainStore().get(VMLX_BEARER_ACCOUNT) or "").strip()
-                            if not bearer:
-                                raise ValueError(
-                                    "8067 需要 Bearer 凭据；请通过 insights-configure --bearer-token-stdin 保存"
-                                )
-                        tunnel = Tunnel(
-                            host=args.host,
-                            user=args.user,
-                            local_port=args.local_port,
-                            remote_port=args.remote_port,
-                            identity_file=args.identity_file,
+                        provider_session = _InsightsProviderSession(args, paths)
+                        provider_session.__enter__()
+                        client = provider_session.gated_client(
+                            minimum_idle_seconds=args.minimum_idle_seconds
                         )
-                        base_url = tunnel.__enter__()
-                        client = VMLXClient(
-                            base_url,
-                            model=args.model,
-                            bearer_token=bearer,
-                            timeout=1800.0,
-                        )
-                        available_models = {
-                            str(item.get("id") or "") for item in client.models()
-                        }
-                        if args.model not in available_models:
-                            raise ValueError(f"远端未提供指定模型：{args.model}")
-                        if args.remote_port == 11435:
-                            # The scheduled daily lane shares the same engine as
-                            # historical backfill. Recheck scheduler admission
-                            # before every Map/Reduce request so neither lane
-                            # blindly submits while vMLX is already occupied.
-                            client = _LoadAwareBackfillClient(
-                                client,
-                                models=[{"id": value} for value in available_models],
-                                requested_model=args.model,
-                            )
                     except (ValueError, VMLXError) as exc:
-                        if tunnel is not None:
-                            tunnel.__exit__(*sys.exc_info())
-                        tunnel = None
+                        if provider_session is not None:
+                            provider_session.__exit__(*sys.exc_info())
+                        provider_session = None
                         client = None
                         model_unavailable_reason = str(exc)
                 try:
@@ -934,9 +1086,15 @@ def main(argv: list[str] | None = None) -> None:
                         InsightsRunOptions(
                             report_date=report_date,
                             timezone=args.timezone,
+                            provider=args.provider,
                             model=args.model,
+                            structured_output_version=args.structured_output_version,
+                            max_chunk_chars=(
+                                args.max_chunk_chars or InsightsRunOptions.max_chunk_chars
+                            ),
                             dry_run=args.dry_run,
                             trigger="scheduled" if args.scheduled else "manual",
+                            activate=not args.no_activate,
                             model_unavailable_reason=model_unavailable_reason,
                             map_checkpoint_path=(
                                 None
@@ -949,8 +1107,8 @@ def main(argv: list[str] | None = None) -> None:
                         meeting_database=meeting_database,
                     )
                 finally:
-                    if tunnel is not None:
-                        tunnel.__exit__(None, None, None)
+                    if provider_session is not None:
+                        provider_session.__exit__(None, None, None)
                 if not args.dry_run:
                     json_path, markdown_path = export_report(paths, report)
                     report["exports"] = {
@@ -970,6 +1128,8 @@ def main(argv: list[str] | None = None) -> None:
                             separators=(",", ":"),
                         )
                     )
+                    if not report.get("published"):
+                        raise SystemExit(75)
                 else:
                     print(json.dumps(report, ensure_ascii=False, indent=2))
             finally:
@@ -984,7 +1144,19 @@ def main(argv: list[str] | None = None) -> None:
             mail_session_manager: ReaderSessionManager | None = None
             mail_unavailable_reason: str | None = None
             insights_database: InsightsDatabase | None = None
-            insights_refresh_controller = BackgroundInsightsRefreshController(paths)
+            refresh_provider = _resolve_insights_provider(
+                provider=args.insights_provider,
+                model=args.insights_model,
+                local_port=args.insights_local_port,
+                remote_port=None,
+                lane="daily",
+            )
+            insights_refresh_controller = BackgroundInsightsRefreshController(
+                paths,
+                provider=str(refresh_provider["provider"]),
+                model=str(refresh_provider["model"]),
+                local_port=int(refresh_provider["local_port"]),
+            )
             insights_unavailable_reason: str | None = None
             try:
                 mail_session_manager = ReaderSessionManager(
@@ -1069,6 +1241,11 @@ def main(argv: list[str] | None = None) -> None:
                 },
                 insights_schedule={
                     "enabled": True,
+                    "provider": str(refresh_provider["provider"]),
+                    "model": str(refresh_provider["model"]),
+                    "structured_output_version": str(
+                        refresh_provider["structured_output_version"]
+                    ),
                     "hour": DEFAULT_INSIGHTS_SYNC_HOUR,
                     "minute": DEFAULT_INSIGHTS_SYNC_MINUTE,
                     "timezone": DEFAULT_INSIGHTS_TIMEZONE,
@@ -1086,7 +1263,10 @@ def main(argv: list[str] | None = None) -> None:
                         "end_hour": DEFAULT_INSIGHTS_BACKFILL_END_HOUR,
                         "minimum_idle_seconds": DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS,
                         "continue_minimum_idle_seconds": (
-                            DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS
+                            DEFAULT_INSIGHTS_BACKFILL_MIN_IDLE_SECONDS
+                            if refresh_provider["provider"]
+                            == INSIGHTS_PROVIDER_QWEN214
+                            else DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS
                         ),
                         "direction": "forward",
                     },
@@ -1130,6 +1310,47 @@ def _backfill_step_skip_result(outcome: str, reason: str) -> dict[str, Any]:
     }
 
 
+def _reduce_degraded_acceptance(
+    insights_database: InsightsDatabase,
+    report: Mapping[str, Any],
+    *,
+    report_date: str,
+    timezone: str,
+    model_id: str,
+    provider: str,
+    structured_output_version: str,
+) -> dict[str, Any] | None:
+    """Return the partial-streak info once a reduce-degraded report is acceptable.
+
+    A dense day can make the reduce fail deterministically (runaway output
+    that never parses as valid JSON).  Once the same date has enough
+    consecutive reduce-degraded partial runs, the deterministic fallback
+    report — which already carries degraded_reason/reduce_failure metadata —
+    is accepted instead of retrying the hopeless reduce forever.
+    """
+    if report.get("model_status") != "partial" or not report.get("reduce_failure"):
+        return None
+    partials = insights_database.consecutive_reduce_degraded_partials(
+        report_date=report_date,
+        timezone=timezone,
+        model_id=model_id,
+        prompt_version=PROMPT_VERSION,
+        config_requirements={
+            "provider": provider,
+            "structured_output_version": structured_output_version,
+            "analysis_mode": BACKFILL_ANALYSIS_MODE,
+            "activate": False,
+            "include_carryover": False,
+        },
+    )
+    if (
+        int(partials["streak"])
+        < DEFAULT_INSIGHTS_BACKFILL_ACCEPT_DEGRADED_AFTER_PARTIALS
+    ):
+        return None
+    return partials
+
+
 def _run_insights_backfill_step(
     args: argparse.Namespace,
     paths: ArchivePaths,
@@ -1146,6 +1367,28 @@ def _run_insights_backfill_step(
     engine activity, and a short settle after a step that occupied the engine
     itself.
     """
+
+    provider_fields = {
+        "provider",
+        "model",
+        "structured_output_version",
+        "local_port",
+        "remote_host",
+        "remote_port",
+    }
+    if any(not hasattr(args, field) for field in provider_fields):
+        if not hasattr(args, "provider"):
+            inferred_model = str(getattr(args, "model", "") or "")
+            explicit_legacy_route = getattr(args, "remote_port", None) is not None
+            args.provider = (
+                INSIGHTS_PROVIDER_QWEN214
+                if not explicit_legacy_route
+                and inferred_model in {"", DEFAULT_QWEN214_MODEL}
+                else INSIGHTS_PROVIDER_VMLX179
+            )
+        _apply_insights_provider_args(args, lane="backfill")
+    if not hasattr(args, "identity_file"):
+        args.identity_file = DEFAULT_VMLX_IDENTITY_FILE
 
     idle_threshold = (
         args.minimum_idle_seconds if min_idle_seconds is None else int(min_idle_seconds)
@@ -1213,7 +1456,9 @@ def _run_insights_backfill_step(
         campaign_options = InsightsRunOptions(
             report_date=newest,
             timezone=args.timezone,
+            provider=args.provider,
             model=args.model,
+            structured_output_version=args.structured_output_version,
             trigger=BACKFILL_ANALYSIS_MODE,
             analysis_mode=BACKFILL_ANALYSIS_MODE,
             activate=False,
@@ -1224,7 +1469,9 @@ def _run_insights_backfill_step(
             oldest_date=str(oldest),
             newest_date=newest,
             timezone=args.timezone,
+            provider=args.provider,
             model=args.model,
+            structured_output_version=args.structured_output_version,
             prompt_version=PROMPT_VERSION,
             analysis_config=insights_analysis_config(campaign_options),
             archive_bounds=bounds,
@@ -1236,7 +1483,9 @@ def _run_insights_backfill_step(
             audit_options = InsightsRunOptions(
                 report_date=str(audit_date),
                 timezone=args.timezone,
+                provider=args.provider,
                 model=args.model,
+                structured_output_version=args.structured_output_version,
                 trigger=BACKFILL_ANALYSIS_MODE,
                 analysis_mode=BACKFILL_ANALYSIS_MODE,
                 activate=False,
@@ -1272,7 +1521,9 @@ def _run_insights_backfill_step(
         run_options = InsightsRunOptions(
             report_date=report_date,
             timezone=args.timezone,
+            provider=args.provider,
             model=args.model,
+            structured_output_version=args.structured_output_version,
             trigger=BACKFILL_ANALYSIS_MODE,
             analysis_mode=BACKFILL_ANALYSIS_MODE,
             activate=False,
@@ -1329,6 +1580,8 @@ def _run_insights_backfill_step(
             prompt_version=PROMPT_VERSION,
             source_snapshot_hash=str(identity["source_snapshot_hash"]),
             config_requirements={
+                "provider": args.provider,
+                "structured_output_version": args.structured_output_version,
                 "max_chunk_chars": run_options.max_chunk_chars,
                 "max_output_tokens": run_options.max_output_tokens,
                 "projection_version": PROJECTION_VERSION,
@@ -1437,60 +1690,20 @@ def _run_insights_backfill_step(
                 )
                 return _backfill_step_result(state, outcome="error")
         else:
-            from .vmlx import Tunnel, VMLXClient, VMLXError
-
             try:
-                with Tunnel(
-                    host=args.host,
-                    user=args.user,
-                    local_port=args.local_port,
-                    remote_port=args.remote_port,
-                    identity_file=args.identity_file,
-                ) as base_url:
-                    raw_client = VMLXClient(base_url, model=args.model, timeout=1800.0)
-                    models = raw_client.models()
-                    first = evaluate_vmlx_load(
-                        raw_client.health(),
-                        models,
-                        requested_model=args.model,
-                        minimum_idle_seconds=idle_threshold,
-                    )
-                    first = _warm_cold_start_vmlx(
-                        raw_client,
-                        first,
-                        models=models,
-                        requested_model=args.model,
-                        minimum_idle_seconds=idle_threshold,
-                    )
-                    if not first["ready"]:
+                with _InsightsProviderSession(args, paths) as provider_session:
+                    load = provider_session.initial_load(idle_threshold)
+                    health_summary = dict(load.get("summary") or {})
+                    if not load["ready"]:
                         state = record_backfill_deferred(
                             paths.insights_backfill_state,
                             state,
-                            reason=str(first["reason"]),
-                            health=first["summary"],
-                        )
-                        return _backfill_step_result(state, outcome="deferred")
-                    time.sleep(2.0)
-                    second = evaluate_vmlx_load(
-                        raw_client.health(),
-                        models,
-                        requested_model=args.model,
-                        minimum_idle_seconds=idle_threshold,
-                    )
-                    health_summary = dict(second["summary"])
-                    health_summary["idle_samples"] = 2
-                    if not second["ready"]:
-                        state = record_backfill_deferred(
-                            paths.insights_backfill_state,
-                            state,
-                            reason=str(second["reason"]),
+                            reason=str(load["reason"]),
                             health=health_summary,
                         )
                         return _backfill_step_result(state, outcome="deferred")
-                    client = _LoadAwareBackfillClient(
-                        raw_client,
-                        models=models,
-                        requested_model=args.model,
+                    client = provider_session.gated_client(
+                        minimum_idle_seconds=idle_threshold,
                         hard_deadline_monotonic=hard_deadline_monotonic,
                     )
                     try:
@@ -1505,13 +1718,31 @@ def _run_insights_backfill_step(
                             meeting_database=meeting_database,
                         )
                         if client.step_budget_exhausted:
-                            state = record_backfill_deferred(
-                                paths.insights_backfill_state,
-                                state,
-                                reason="scheduled_step_budget_exhausted",
-                                health=health_summary,
-                            )
-                            return _backfill_step_result(state, outcome="deferred")
+                            if (
+                                _reduce_degraded_acceptance(
+                                    insights_database,
+                                    report,
+                                    report_date=report_date,
+                                    timezone=args.timezone,
+                                    model_id=args.model,
+                                    provider=args.provider,
+                                    structured_output_version=args.structured_output_version,
+                                )
+                                is None
+                            ):
+                                state = record_backfill_deferred(
+                                    paths.insights_backfill_state,
+                                    state,
+                                    reason="scheduled_step_budget_exhausted",
+                                    health=health_summary,
+                                )
+                                return _backfill_step_result(
+                                    state, outcome="deferred"
+                                )
+                            # The reduce died on the step deadline, but the
+                            # deterministic fallback report is complete; fall
+                            # through so the publish gate below can accept it
+                            # and unstick the date.
                     except Exception as exc:
                         state = record_backfill_error(
                             paths.insights_backfill_state,
@@ -1523,7 +1754,7 @@ def _run_insights_backfill_step(
                 state = record_backfill_deferred(
                     paths.insights_backfill_state,
                     state,
-                    reason="vmlx_probe_failed",
+                    reason=f"{args.provider}_probe_failed",
                 )
                 return _backfill_step_result(state, outcome="deferred")
 
@@ -1531,12 +1762,51 @@ def _run_insights_backfill_step(
             "success",
             "not_required",
         }:
-            state = record_backfill_error(
+            partials = _reduce_degraded_acceptance(
+                insights_database,
+                report,
+                report_date=report_date,
+                timezone=args.timezone,
+                model_id=args.model,
+                provider=args.provider,
+                structured_output_version=args.structured_output_version,
+            )
+            if partials is None:
+                state = record_backfill_error(
+                    paths.insights_backfill_state,
+                    state,
+                    reason=(
+                        f"analysis_not_publishable:"
+                        f"{report.get('model_status') or 'unknown'}"
+                    ),
+                )
+                return _backfill_step_result(state, outcome="error")
+            degraded_streak = int(partials["streak"])
+            degraded_run_id = (
+                int(partials["latest_run_id"])
+                if partials["latest_run_id"] is not None
+                else None
+            )
+            try:
+                export_report(paths, report)
+            except OSError:
+                state = record_backfill_error(
+                    paths.insights_backfill_state,
+                    state,
+                    reason="historical_export_failed",
+                )
+                return _backfill_step_result(state, outcome="error")
+            state = record_backfill_success(
                 paths.insights_backfill_state,
                 state,
-                reason=f"analysis_not_publishable:{report.get('model_status') or 'unknown'}",
+                report_date=report_date,
+                source_snapshot_hash=str(identity["source_snapshot_hash"]),
+                run_id=degraded_run_id,
+                empty_day=not bool(source.get("evidence")),
+                degraded_after_partials=degraded_streak,
+                health=health_summary,
             )
-            return _backfill_step_result(state, outcome="error")
+            return _backfill_step_result(state, outcome="degraded")
         try:
             export_report(paths, report)
         except OSError:
@@ -1605,11 +1875,12 @@ def _run_insights_backfill_loop(
 
     Each iteration runs exactly one locked step, so the daily insights lane can
     still acquire ``insights.lock`` between steps.  A step that occupied the
-    engine itself is followed immediately with only a short settle threshold;
-    any sign of external activity (busy, cooldown, probe failure, lock held by
-    another lane) restores the full minimum-idle requirement and waits before
-    the next attempt.  Persistent step errors eventually exit the process so
-    launchd applies its ThrottleInterval before restarting the loop.
+    engine itself may use the legacy vMLX short-settle optimization. Qwen214
+    keeps the full stable-counter interval on every continuation. Any sign of
+    external activity (busy, cooldown, probe failure, lock held by another
+    lane) restores the full minimum-idle requirement and waits before the next
+    attempt. Persistent step errors eventually exit the process so launchd
+    applies its ThrottleInterval before restarting the loop.
     """
 
     # Loop steps reuse the scheduled semantics: the configured window and the
@@ -1622,6 +1893,8 @@ def _run_insights_backfill_loop(
             "min_idle_seconds": (
                 DEFAULT_INSIGHTS_BACKFILL_CONTINUE_MIN_IDLE_SECONDS
                 if continuation
+                and getattr(args, "provider", INSIGHTS_PROVIDER_VMLX179)
+                == INSIGHTS_PROVIDER_VMLX179
                 else None
             )
         }
@@ -1652,11 +1925,11 @@ def _run_insights_backfill_loop(
             continuation = False
             time.sleep(DEFAULT_INSIGHTS_BACKFILL_LOOP_YIELD_SECONDS)
             continue
-        if outcome == "success" or (
+        if outcome in {"success", "degraded"} or (
             outcome == "deferred" and reason == "scheduled_step_budget_exhausted"
         ):
-            # The previous step occupied the engine itself; a short settle is
-            # enough before submitting the next date.
+            # The legacy vMLX route permits its short self-settle optimization.
+            # Qwen214 always keeps the full counter-stable 60-second gate.
             consecutive_errors = 0
             continuation = True
             time.sleep(DEFAULT_INSIGHTS_BACKFILL_LOOP_YIELD_SECONDS)
@@ -1741,6 +2014,145 @@ def _warm_cold_start_vmlx(
     return refreshed
 
 
+class _InsightsProviderSession:
+    """Open one fixed provider route without credential or fallback crossover."""
+
+    def __init__(self, args: argparse.Namespace, paths: ArchivePaths) -> None:
+        self.args = args
+        self.paths = paths
+        self.tunnel: Any | None = None
+        self.client: Any | None = None
+        self.models: list[dict[str, Any]] = []
+        self.qwen_gate: Any | None = None
+
+    def __enter__(self) -> "_InsightsProviderSession":
+        from .vmlx import Tunnel, VMLXClient
+
+        bearer: str | None = None
+        if self.args.provider == INSIGHTS_PROVIDER_QWEN214 and (
+            self.args.host != DEFAULT_VMLX_HOST
+            or self.args.user != DEFAULT_VMLX_USER
+            or self.args.model != DEFAULT_QWEN214_MODEL
+            or self.args.remote_host != DEFAULT_QWEN214_REMOTE_HOST
+            or self.args.remote_port != DEFAULT_QWEN214_REMOTE_PORT
+        ):
+            raise ValueError("Qwen214 provider route or exact model was altered")
+        if self.args.provider == INSIGHTS_PROVIDER_VMLX179 and self.args.remote_port == 8067:
+            bearer = (KeychainStore().get(VMLX_BEARER_ACCOUNT) or "").strip()
+            if not bearer:
+                raise ValueError(
+                    "8067 需要 Bearer 凭据；请通过 insights-configure --bearer-token-stdin 保存"
+                )
+        self.tunnel = Tunnel(
+            host=self.args.host,
+            user=self.args.user,
+            local_port=self.args.local_port,
+            remote_port=self.args.remote_port,
+            identity_file=self.args.identity_file,
+            remote_host=self.args.remote_host,
+        )
+        try:
+            base_url = self.tunnel.__enter__()
+            if self.args.provider == INSIGHTS_PROVIDER_QWEN214:
+                from .qwen214 import Qwen214Client, Qwen214IdleObservationStore
+
+                self.client = Qwen214Client(
+                    base_url,
+                    model=self.args.model,
+                    timeout=3600.0,
+                )
+                self.qwen_gate = Qwen214IdleObservationStore(
+                    self.paths.qwen214_idle_observation
+                )
+            elif self.args.provider == INSIGHTS_PROVIDER_VMLX179:
+                self.client = VMLXClient(
+                    base_url,
+                    model=self.args.model,
+                    bearer_token=bearer,
+                    timeout=3600.0,
+                )
+            else:
+                raise ValueError(f"不支持的洞察 provider：{self.args.provider}")
+            self.models = list(self.client.models())
+            available = {str(item.get("id") or "") for item in self.models}
+            if self.args.model not in available:
+                raise ValueError(f"远端未提供指定模型：{self.args.model}")
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        tunnel = self.tunnel
+        self.tunnel = None
+        if tunnel is not None:
+            tunnel.__exit__(exc_type, exc, traceback)
+
+    def initial_load(self, minimum_idle_seconds: int) -> dict[str, Any]:
+        if self.args.provider == INSIGHTS_PROVIDER_QWEN214:
+            assert self.qwen_gate is not None and self.client is not None
+            return self.qwen_gate.probe(
+                self.client,
+                minimum_idle_seconds=max(60, int(minimum_idle_seconds)),
+            )
+        assert self.client is not None
+        first = evaluate_vmlx_load(
+            self.client.health(),
+            self.models,
+            requested_model=self.args.model,
+            minimum_idle_seconds=minimum_idle_seconds,
+        )
+        first = _warm_cold_start_vmlx(
+            self.client,
+            first,
+            models=self.models,
+            requested_model=self.args.model,
+            minimum_idle_seconds=minimum_idle_seconds,
+        )
+        if not first["ready"]:
+            return first
+        time.sleep(2.0)
+        second = evaluate_vmlx_load(
+            self.client.health(),
+            self.models,
+            requested_model=self.args.model,
+            minimum_idle_seconds=minimum_idle_seconds,
+        )
+        second["summary"] = {**dict(second.get("summary") or {}), "idle_samples": 2}
+        return second
+
+    def gated_client(
+        self,
+        *,
+        minimum_idle_seconds: int,
+        hard_deadline_monotonic: float | None = None,
+    ) -> Any:
+        assert self.client is not None
+        if self.args.provider == INSIGHTS_PROVIDER_QWEN214:
+            assert self.qwen_gate is not None
+            qwen_minimum_idle_seconds = max(60, int(minimum_idle_seconds))
+            return _LoadAwareBackfillClient(
+                self.client,
+                models=self.models,
+                requested_model=self.args.model,
+                hard_deadline_monotonic=hard_deadline_monotonic,
+                stability_seconds=0,
+                load_probe=lambda: self.qwen_gate.probe(
+                    self.client,
+                    minimum_idle_seconds=qwen_minimum_idle_seconds,
+                ),
+                reset_before_submission=self.qwen_gate.reset_for_submission,
+            )
+        if self.args.remote_port != DEFAULT_VMLX_REMOTE_PORT:
+            return self.client
+        return _LoadAwareBackfillClient(
+            self.client,
+            models=self.models,
+            requested_model=self.args.model,
+            hard_deadline_monotonic=hard_deadline_monotonic,
+        )
+
+
 class _LoadAwareBackfillClient:
     """Recheck direct-engine scheduler admission before every model request."""
 
@@ -1755,6 +2167,8 @@ class _LoadAwareBackfillClient:
         stability_seconds: float = 2.0,
         hard_deadline_monotonic: float | None = None,
         minimum_call_budget_seconds: float = 420.0,
+        load_probe: Any | None = None,
+        reset_before_submission: Any | None = None,
     ) -> None:
         self.client = client
         self.models = models
@@ -1764,6 +2178,8 @@ class _LoadAwareBackfillClient:
         self.stability_seconds = max(0.0, float(stability_seconds))
         self.hard_deadline_monotonic = hard_deadline_monotonic
         self.minimum_call_budget_seconds = max(0.0, float(minimum_call_budget_seconds))
+        self.load_probe = load_probe
+        self.reset_before_submission = reset_before_submission
         self.blocked = False
         self.cold_start_warmup_attempted = False
         self.step_budget_exhausted = False
@@ -1793,11 +2209,15 @@ class _LoadAwareBackfillClient:
             if admission_deadline is not None and time.monotonic() >= admission_deadline:
                 self._raise_step_budget_exhausted()
             try:
-                load = evaluate_vmlx_load(
-                    self.client.health(),
-                    self.models,
-                    requested_model=self.requested_model,
-                    minimum_idle_seconds=0,
+                load = (
+                    self.load_probe()
+                    if self.load_probe is not None
+                    else evaluate_vmlx_load(
+                        self.client.health(),
+                        self.models,
+                        requested_model=self.requested_model,
+                        minimum_idle_seconds=0,
+                    )
                 )
                 health_errors = 0
             except Exception:
@@ -1813,6 +2233,8 @@ class _LoadAwareBackfillClient:
                 self.blocked = True
                 raise RuntimeError("historical_backfill_load_gate_closed") from None
             if (
+                self.load_probe is None
+                and
                 load.get("reason") == "vmlx_last_request_uninitialized"
                 and not self.cold_start_warmup_attempted
             ):
@@ -1836,6 +2258,8 @@ class _LoadAwareBackfillClient:
             raise RuntimeError("historical_backfill_load_gate_closed")
         if admission_deadline is not None and time.monotonic() >= admission_deadline:
             self._raise_step_budget_exhausted()
+        if self.reset_before_submission is not None:
+            self.reset_before_submission()
         try:
             return self.client.chat_json(
                 messages,

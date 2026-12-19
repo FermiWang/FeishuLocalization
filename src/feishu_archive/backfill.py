@@ -104,6 +104,8 @@ def ensure_backfill_state(
     prompt_version: str,
     analysis_config: Mapping[str, Any],
     archive_bounds: Mapping[str, Any],
+    provider: str = "vmlx179",
+    structured_output_version: str = "prompt-json-v1",
     extend_newest: bool = False,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
@@ -115,7 +117,9 @@ def ensure_backfill_state(
         "analysis_mode": BACKFILL_ANALYSIS_MODE,
         "direction": "forward",
         "timezone": timezone,
+        "provider": provider,
         "model": model,
+        "structured_output_version": structured_output_version,
         "prompt_version": prompt_version,
         "analysis_config_hash": hashlib.sha256(
             json.dumps(
@@ -250,6 +254,7 @@ def record_backfill_success(
     empty_day: bool,
     reused: bool = False,
     covered_by_daily: bool = False,
+    degraded_after_partials: int | None = None,
     health: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
@@ -270,6 +275,10 @@ def record_backfill_success(
     updated = dict(state)
     source_snapshot_hashes = dict(updated.get("source_snapshot_hashes") or {})
     source_snapshot_hashes[report_date] = snapshot_hash
+    degraded = degraded_after_partials is not None
+    degraded_days = list(updated.get("degraded_days") or [])
+    if degraded and report_date not in degraded_days:
+        degraded_days.append(report_date)
     updated.update(
         {
             "status": "auditing" if complete else "running",
@@ -298,16 +307,29 @@ def record_backfill_success(
             "empty_days": int(updated.get("empty_days") or 0) + int(empty_day),
             "daily_covered_days": int(updated.get("daily_covered_days") or 0)
             + int(covered_by_daily),
+            "degraded_days": degraded_days,
+            "degraded_accepted_days": int(updated.get("degraded_accepted_days") or 0)
+            + int(degraded),
             "last_attempt_at": now_ms,
             "last_completed_at": now_ms,
             "last_report_date": report_date,
             "last_run_id": run_id,
             "last_outcome": (
-                "daily_current_covered"
-                if covered_by_daily
-                else ("reused" if reused else ("empty" if empty_day else "success"))
+                "degraded"
+                if degraded
+                else (
+                    "daily_current_covered"
+                    if covered_by_daily
+                    else (
+                        "reused" if reused else ("empty" if empty_day else "success")
+                    )
+                )
             ),
-            "last_reason": None,
+            "last_reason": (
+                f"accepted_degraded_after_{degraded_after_partials}_partials"
+                if degraded
+                else None
+            ),
             "last_health": dict(health or {}),
             "updated_at": now_ms,
             "analysis_finished_at": now_ms if complete else None,
@@ -386,7 +408,9 @@ def record_backfill_audit(
                 "analysis_mode",
                 "direction",
                 "timezone",
+                "provider",
                 "model",
+                "structured_output_version",
                 "prompt_version",
                 "analysis_config_hash",
             )
@@ -571,7 +595,9 @@ def _new_campaign_state(
             "projection_reset_required": existing.get(
                 "projection_reset_required", True
             ),
+            "provider": existing.get("provider"),
             "model": existing.get("model"),
+            "structured_output_version": existing.get("structured_output_version"),
             "prompt_version": existing.get("prompt_version"),
             "analysis_config_hash": existing.get("analysis_config_hash"),
             "updated_at": existing.get("updated_at"),
@@ -621,6 +647,8 @@ def _new_campaign_state(
         "successful_days": 0,
         "empty_days": 0,
         "daily_covered_days": 0,
+        "degraded_days": [],
+        "degraded_accepted_days": 0,
         "audited_days": 0,
         "audit_cycles_completed": 0,
         "deferred_attempts": 0,
